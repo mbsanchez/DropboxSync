@@ -356,28 +356,63 @@ there. Nothing is queued on the host: a failure answers the system, which retrie
   and that content was never in Finder (the sync folder refuses the same, DBSYNC-114). A delete the system
   does not mark recursive is refused with `directoryNotEmpty` when the projection holds children.
 - **A folder that changed since Finder caught up** (DBSYNC-122). A folder has no content version, and
-  `delete_v2` deletes it whole, so every delete carries `seen`: the highest anchor the system has handed back
-  to the working set's `enumerateChanges`. A folder enumerator's anchor does not count: it covers that
-  folder's listing only. *Inferred, not documented:* the header says only that the system resumes from the
-  latest anchor it was given, and this rule reads that as "applied, so shown in Finder"; an anchor merely
-  served is not trusted. The host refuses (`deletionRejected`) when the live folder, or any row under it at
-  any visibility, has a `changed_seq` above `seen`, or when `seen` is of another generation (a projection
-  database since recreated). It checks before the mass-deletion breaker, so a refused folder neither asks the
-  user nor counts toward the next burst, and again once admitted, for a change that landed while the user
-  answered. On a refusal it signals the working set, through the same gate and removal hold as every other
-  signal: the system catches up and shows the folder as Dropbox has it, and a later delete goes through. A
-  file ignores `seen`, and so does a folder already deleted or hidden, which is answered as before. A request
-  without `seen` (an extension that has not confirmed an anchor since it started, or an older one) deletes as
-  before.
+  `delete_v2` deletes it whole, so every delete carries `seen`: the last anchor the system handed back to the
+  working set's `enumerateChanges`. A folder enumerator's anchor does not count, because it covers only that
+  folder's listing.
+  - *Inferred, not documented.* The header says only that the system resumes from the latest anchor it was
+    given. This rule reads that as "applied, so shown in Finder", and does not trust an anchor that was merely
+    served. Also inferred: that a working-set listing served in pages shows every row at or below the anchor
+    it ends on. A row changed between a page read and the anchor read is not in any page.
+  - *Kept across relaunches.* The extension keeps the anchor in its own defaults, per domain. The system
+    stops an idle extension routinely and keeps its own anchor across that. The extension keeps the last
+    anchor handed back, not the highest: the last one is where the system resumes, and a lower anchor only
+    refuses more.
+  - *The rule.* The host refuses (`deletionRejected`) when the live folder, or any row under it at any
+    visibility, has a `remote_seq` above `seen` (below), or when `seen` is of another generation (a projection
+    database since recreated), or when `seen` is past the database's head (a database put back from a
+    copy, since the extension keeps its anchor).
+  - *Finder's own writes.* The check reads `fp_item.remote_seq`, not `changed_seq`. `remote_seq` is the
+    last stamp a row took from any writer other than the extension's own.
+    - The own writers are: a create, rename, move or edit answered with the item; a delete's tombstone; a
+      pin. They restamp rows without a signal, so the anchor stays below them. Each row they restamp keeps
+      the `remote_seq` it had, and a row they create starts at 0.
+    - The one exception is an orphan healed by an own write: a folder created where Dropbox had left
+      children with no parent row. Those children go live with the `remote_seq` they had. Dropbox can have
+      such children only when it has already deleted the folder (otherwise the create collides), so the
+      delete takes nothing extra.
+    - So Finder's own change does not count. A change from Dropbox that the same write restamped still
+      counts: a child added on Dropbox and then restamped by a pin of its folder, or by a move into a
+      pinned folder.
+    - A conflicted copy is recorded as a change from Dropbox, because the system was never handed it.
+    - Stored in the database, so it survives a restart. `fp_state.remote_through` records the last value a
+      writer of this build took. At startup, every row stamped above it counts as changed at its stamp:
+      all rows of a database from before the column, and every row an older build stamped while it ran on
+      this database in between.
+    - The echo of an own write that Dropbox reports differently is a change from Dropbox: for example, a
+      file moved with its folder takes a new `rev`. That delta signals, so it falls under *confirmed one
+      call late*.
+  - *Order against the breaker.* The check runs before the mass-deletion breaker, so a folder refused there
+    neither asks the user nor counts toward the next burst. It runs again once the delete is admitted, for a
+    change that landed while the user answered. A refusal at that point has already been counted.
+  - *On a refusal.* The host signals the working set, through the same gate and removal hold as every other
+    signal. The system catches up and shows the folder as Dropbox has it, and a later delete goes through.
+  - *What is not checked.* A file ignores `seen`. So does a folder already deleted or hidden, which is
+    answered as before. A request without `seen` deletes as before: an extension that has never confirmed an
+    anchor, or an older one.
   - *Confirmed one call late.* The anchor handed back is the one the previous call ended on, so a change
     delivered by the latest call is confirmed only by the next one. A delete in between is refused once, its
     signal makes that next call happen, and a delete after it goes through. A change not delivered yet can
     take two refusals: one call delivers it, the next confirms it, and the removal hold can delay both. The
     extension does not signal on its own to shorten this, because such a signal would bypass the hold that
     keeps a split rename from reaching Finder.
-  - *Not covered.* A change Dropbox made that the projection has not received yet (long-poll lag), one landing
-    between the check and `delete_v2`, and a delete before the extension's first confirmed anchor after a
-    restart. All are recoverable from Dropbox's deleted files.
+  - *Not covered.* All of these are recoverable from Dropbox's deleted files:
+    - a change Dropbox made that the projection has not received yet (long-poll lag);
+    - a change landing between the check and `delete_v2`;
+    - a delete before the extension has ever confirmed an anchor;
+    - a domain removed and added again under the same identifier, which starts from the anchor the
+      extension kept, while the system imports again. That is no looser than no anchor at all;
+    - a child whose `path_lower` has not followed a folder renamed in Finder yet (that update is a
+      separate write, logged when it fails). The check finds children by path.
 - **Deleted on Dropbox meanwhile.** An edit or a move of an item that Dropbox deleted answers `noSuchItem`
   for the item (the header's rule: the system deletes it from disk, or re-creates it when it holds an
   edit); a create in, or a move into, a folder that Dropbox deleted answers `noSuchItem` for that folder. While a removal is still held back from the system it answers a transient error instead,

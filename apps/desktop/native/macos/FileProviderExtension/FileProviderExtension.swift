@@ -16,14 +16,20 @@ final class DropboxSyncFileProvider: NSObject, NSFileProviderReplicatedExtension
     private let domain: NSFileProviderDomain
     private let store: ProjectionStore?
     private let exchange: ExchangeClient?
-    /// What the system has applied, which a folder delete carries (DBSYNC-122).
-    private let confirmed = ConfirmedAnchor()
+    /// What the system has applied, which a folder delete carries (DBSYNC-122). Kept in the extension's
+    /// own defaults, per domain, so it outlives the process.
+    private let confirmed: ConfirmedAnchor
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         let (store, exchange) = Self.openContainer()
         self.store = store
         self.exchange = exchange
+        let key = "confirmedAnchor." + domain.identifier.rawValue
+        self.confirmed = ConfirmedAnchor(
+            load: { UserDefaults.standard.data(forKey: key) },
+            save: { UserDefaults.standard.set($0, forKey: key) }
+        )
         super.init()
         fpLog.info("init domain=\(domain.identifier.rawValue, privacy: .public)")
     }
@@ -362,13 +368,10 @@ final class DropboxSyncFileProvider: NSObject, NSFileProviderReplicatedExtension
             return progress
         }
         let store = self.store
-        var isFolder = false
-        if case .live(let row)? = try? requireStore(store).presence(itemId) {
-            isFolder = row.isFolder
-        }
         // A delete that is not recursive must not take children the system has not seen yet, such as
         // files added on Dropbox since the folder was last listed: Dropbox deletes a folder whole.
-        if !options.contains(.recursive), isFolder,
+        if !options.contains(.recursive),
+           case .live(let row)? = try? requireStore(store).presence(itemId), row.isFolder,
            let children = try? requireStore(store).children(of: itemId, afterItem: 0, limit: 1),
            !children.isEmpty {
             completionHandler(NSFileProviderError(.directoryNotEmpty))

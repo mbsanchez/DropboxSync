@@ -195,14 +195,28 @@ struct ProjectionAnchor: Equatable {
     }
 }
 
-/// The highest anchor the system has handed back to `enumerateChanges`, which a folder delete carries
-/// (DBSYNC-122). The system passes an anchor back only once it applied every change up to it, so the
-/// rows at or below it are what Finder shows; an anchor merely served may not be applied yet. Kept only
-/// for anchors that were read, never for an expired one, and a new generation replaces the old one.
-/// Enumerators and `deleteItem` run on different queues, hence the lock.
+/// The last anchor the system handed back to the working set's `enumerateChanges`, which a folder delete
+/// carries (DBSYNC-122). The system passes an anchor back only once it applied every change up to it, so
+/// the rows at or below it are what Finder shows; an anchor merely served may not be applied yet. Kept only
+/// for anchors that were read, never for an expired one.
+///
+/// The last one, not the highest: it is where the system resumes, so if it ever resumes lower (it lost what
+/// it had applied) the lower one is what Finder shows. A lower anchor only makes a folder delete refuse
+/// more.
+///
+/// Saved through `save` and read back through `load` when the extension starts, so a relaunch (the system
+/// stops an idle extension routinely) keeps it: the system keeps its own anchor across a relaunch too. An
+/// anchor saved by an older item format reads as none. Enumerators and `deleteItem` run on different
+/// queues, hence the lock.
 final class ConfirmedAnchor {
     private let lock = NSLock()
     private var stored: ProjectionAnchor?
+    private let save: (Data) -> Void
+
+    init(load: () -> Data? = { nil }, save: @escaping (Data) -> Void = { _ in }) {
+        self.stored = load().flatMap(ProjectionAnchor.init(encoded:))
+        self.save = save
+    }
 
     var value: ProjectionAnchor? {
         lock.lock()
@@ -213,10 +227,9 @@ final class ConfirmedAnchor {
     func confirm(_ anchor: ProjectionAnchor) {
         lock.lock()
         defer { lock.unlock() }
-        if let current = stored, current.generation == anchor.generation, current.seq >= anchor.seq {
-            return
-        }
+        guard stored != anchor else { return }
         stored = anchor
+        save(anchor.encoded)
     }
 }
 

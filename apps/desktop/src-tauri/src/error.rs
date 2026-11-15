@@ -196,7 +196,10 @@ pub(crate) fn dropbox_error_summary(message: &str) -> Option<&str> {
 }
 
 /// Every 409 that refuses a delete, on either platform, named by its `error_summary` and never by its
-/// path (DBSYNC-122). A `not_found`, which both paths take as done, is not a refusal. The shapes that
+/// path (DBSYNC-122). The caller decides what a refusal is: what it does not take as done. A `not_found`
+/// is done on both paths; `path_lookup/malformed_path` is done on the sync-folder path, which settles it as
+/// gone ([`crate::dropbox_transfer::classify_delete_response`]), and a refusal on the File Provider path,
+/// which keeps the item. The shapes that
 /// tell a stale revision from a busy Dropbox were never captured, so each refusal is logged until they
 /// are. Other lines on the sync-folder path still carry the path and the body; this one does not.
 pub(crate) fn log_delete_refusal(source: &'static str, body: &str) {

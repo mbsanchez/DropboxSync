@@ -8,10 +8,11 @@
 //!   `local_file_index.item_id` so the two can never collide, plus the Dropbox id it stands for. Rows
 //!   are never deleted, so a revival, a reseed or a reset hands the same item the same identifier.
 //! * `fp_item`: one row per item, with the parent as a stored id (0 is the domain root), the
-//!   `path_lower` index that deletes are resolved through, both versions and the `changed_seq` that
-//!   pages the working-set changes.
+//!   `path_lower` index that deletes are resolved through, both versions, the `changed_seq` that
+//!   pages the working-set changes, and `remote_seq`, the last of those not taken by the extension's own
+//!   write, which a folder delete from Finder is checked against (DBSYNC-122).
 //! * `fp_state`: a single row with the anchor ingredients: `generation`, `seq`, `min_valid_seq` and
-//!   `populated`.
+//!   `populated`, plus `remote_through`, the last value a writer that keeps `remote_seq` took.
 //!
 //! ## Where the rules come from, and how far they are checked
 //!
@@ -174,7 +175,8 @@ CREATE TABLE IF NOT EXISTS fp_item (
     meta_version BLOB NOT NULL,
     downloaded INTEGER NOT NULL DEFAULT 0 CHECK (downloaded IN (0, 1)),
     state INTEGER NOT NULL CHECK (state IN (0, 1, 2, 3)),
-    changed_seq INTEGER NOT NULL
+    changed_seq INTEGER NOT NULL,
+    remote_seq INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_fp_item_parent ON fp_item(parent_item, state);
 CREATE INDEX IF NOT EXISTS idx_fp_item_seq ON fp_item(changed_seq);
@@ -189,7 +191,8 @@ CREATE TABLE IF NOT EXISTS fp_state (
     generation INTEGER NOT NULL,
     seq INTEGER NOT NULL,
     min_valid_seq INTEGER NOT NULL,
-    populated INTEGER NOT NULL CHECK (populated IN (0, 1))
+    populated INTEGER NOT NULL CHECK (populated IN (0, 1)),
+    remote_through INTEGER NOT NULL DEFAULT 0
 );
 ";
 
@@ -197,6 +200,7 @@ CREATE TABLE IF NOT EXISTS fp_state (
 /// transactional `migrate`; idempotent, and never alters an existing table.
 pub(super) fn migrate(conn: &Connection) -> AppResult<()> {
     conn.execute_batch(SCHEMA_SQL)?;
+    add_remote_seq(conn)?;
     // Minted once: `OR IGNORE` keeps the generation of an existing database.
     let generation = i64::from(rand::random::<u32>().max(1));
     conn.execute(
@@ -208,6 +212,37 @@ pub(super) fn migrate(conn: &Connection) -> AppResult<()> {
 }
 
 // ── versions ────────────────────────────────────────────────────────────────────────────────────
+
+/// `fp_item.remote_seq` and `fp_state.remote_through` on a database created before them, then the repair
+/// (DBSYNC-122). A writer of this build moves `remote_through` up to every value it took, so a row stamped
+/// above it was stamped by a build that does not keep `remote_seq`: an older one, run on this database in
+/// between, or the one that created it. Each such row counts as changed on Dropbox at its stamp, which
+/// a folder delete can only refuse more on, never less.
+fn add_remote_seq(conn: &Connection) -> AppResult<()> {
+    let has = |table: &str, column: &str| -> rusqlite::Result<bool> {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"),
+            [column],
+            |r| r.get::<_, i64>(0).map(|n| n > 0),
+        )
+    };
+    if !has("fp_item", "remote_seq")? {
+        conn.execute_batch(
+            "ALTER TABLE fp_item ADD COLUMN remote_seq INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !has("fp_state", "remote_through")? {
+        conn.execute_batch(
+            "ALTER TABLE fp_state ADD COLUMN remote_through INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    conn.execute_batch(
+        "UPDATE fp_item SET remote_seq = changed_seq
+         WHERE changed_seq > COALESCE((SELECT remote_through FROM fp_state WHERE id = 1), 0);
+         UPDATE fp_state SET remote_through = seq WHERE id = 1;",
+    )?;
+    Ok(())
+}
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -356,7 +391,11 @@ impl ProjectedEntry {
 /// saved when it ends, so a batch of ten thousand rows does not run twenty thousand statements.
 struct Stamper {
     seq: i64,
+    /// `seq` when the writer opened: what it stamps is above it.
+    start: i64,
     stamped: usize,
+    /// A write the extension made (DBSYNC-122): what it stamps keeps its `remote_seq`.
+    own: bool,
     /// How many rows this writer turned into tombstones (the cap check runs only when it is not 0).
     tombstoned: usize,
     /// How many rows were listed before this writer and are not at the end of it.
@@ -368,7 +407,9 @@ impl Stamper {
         let seq = conn.query_row("SELECT seq FROM fp_state WHERE id = 1", [], |r| r.get(0))?;
         Ok(Self {
             seq,
+            start: seq,
             stamped: 0,
+            own: false,
             tombstoned: 0,
             vanished: 0,
         })
@@ -383,7 +424,11 @@ impl Stamper {
 
     fn save(&self, conn: &Connection) -> rusqlite::Result<()> {
         if self.stamped > 0 {
-            conn.execute("UPDATE fp_state SET seq = ?1 WHERE id = 1", [self.seq])?;
+            // `remote_through`: every value up to here was taken by a writer that keeps `remote_seq`.
+            conn.execute(
+                "UPDATE fp_state SET seq = ?1, remote_through = ?1 WHERE id = 1",
+                [self.seq],
+            )?;
         }
         Ok(())
     }
@@ -1285,6 +1330,13 @@ impl Db {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut st = Stamper::load(&tx)?;
         let out = f(&tx, &mut st)?;
+        if !st.own && st.stamped > 0 {
+            // Every row this writer stamped holds a change Finder has to be shown.
+            tx.prepare_cached(
+                "UPDATE fp_item SET remote_seq = changed_seq WHERE changed_seq > ?1",
+            )?
+            .execute([st.start])?;
+        }
         st.save(&tx)?;
         tx.commit()?;
         let commit = ProjectionCommit {
@@ -1361,6 +1413,22 @@ impl Db {
     /// The delta writer: one invocation's raw entries, folders included. Writes nothing unless the
     /// switch is on and the projection is populated.
     pub(crate) fn project_delta(&self, entries: &[DropboxEntry]) -> AppResult<ProjectionCommit> {
+        self.delta(entries, false)
+    }
+
+    /// [`Db::project_delta`] for a write the extension made and answered with the item, so the system
+    /// holds it: what it stamps keeps the `remote_seq` it had (DBSYNC-122). A new row starts at 0.
+    /// One exception: an orphan the write heals (a folder created where Dropbox had left children with
+    /// no parent row) goes live with the `remote_seq` it had. Dropbox can only have such children when
+    /// it has already deleted the folder, since otherwise the create collides, so nothing extra is lost.
+    pub(crate) fn project_delta_own(
+        &self,
+        entries: &[DropboxEntry],
+    ) -> AppResult<ProjectionCommit> {
+        self.delta(entries, true)
+    }
+
+    fn delta(&self, entries: &[DropboxEntry], own: bool) -> AppResult<ProjectionCommit> {
         let none = ProjectionCommit {
             rows: 0,
             seq: 0,
@@ -1374,6 +1442,7 @@ impl Db {
             return Ok(none);
         }
         let (_, commit) = self.write_projection("delta", |conn, st| {
+            st.own = own;
             if !populated(conn)? {
                 return Ok(());
             }
@@ -1682,10 +1751,13 @@ impl Db {
         Ok(hidden > 0)
     }
 
-    /// Whether the folder, or anything under it, changed after `seq`: a child added, edited, moved in or
-    /// deleted on Dropbox, at any visibility. A folder delete is refused on it, because Finder has not
-    /// shown that change and Dropbox would take it with the folder (DBSYNC-122). `None` when the item is
-    /// not a live folder: a folder already deleted or hidden is answered elsewhere, as before.
+    /// Whether the folder, or anything under it, holds a change from Dropbox after `seq`: a child added,
+    /// edited, moved in or deleted there, a rename made there, at any visibility. Read from `remote_seq`,
+    /// which the extension's own writes leave alone, so a create, rename, edit, delete or pin made in
+    /// Finder does not count, while a change from Dropbox they restamped still does. A folder delete is
+    /// refused on it, because Finder has not shown that change and Dropbox would take it with the folder
+    /// (DBSYNC-122). `None` when the item is not a live folder: a folder already deleted or hidden is
+    /// answered elsewhere, as before.
     pub(crate) fn projection_folder_changed_since(
         &self,
         item_id: i64,
@@ -1694,22 +1766,23 @@ impl Db {
         let conn = self.read_conn()?;
         let folder: Option<(String, i64)> = conn
             .prepare_cached(
-                "SELECT path_lower, changed_seq FROM fp_item WHERE item_id = ?1 AND is_folder = 1 AND state = 0",
+                "SELECT path_lower, remote_seq FROM fp_item WHERE item_id = ?1 AND is_folder = 1 AND state = 0",
             )?
             .query_row([item_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        let Some((path, own)) = folder else {
+        let Some((path, folder_seq)) = folder else {
             return Ok(None);
         };
-        if own > seq {
+        if folder_seq > seq {
             return Ok(Some(true));
         }
-        let newer: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM fp_item WHERE path_lower >= ?1 AND path_lower < ?2 AND changed_seq > ?3",
+        let newer: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM fp_item
+                            WHERE path_lower >= ?1 AND path_lower < ?2 AND remote_seq > ?3)",
             params![format!("{path}/"), format!("{path}0"), seq],
             |r| r.get(0),
         )?;
-        Ok(Some(newer > 0))
+        Ok(Some(newer))
     }
 
     /// After a folder moved here (a rename or move made in Finder), the rows under its old path take the
@@ -1819,6 +1892,8 @@ impl Db {
     /// row, and nothing changed.
     pub(crate) fn set_projection_pinned(&self, item_id: i64, pinned: bool) -> AppResult<bool> {
         let (live, _) = self.write_projection("pin", |conn, st| {
+            // Finder's request, and it changes only what the rows inherit: each keeps its `remote_seq`.
+            st.own = true;
             let state: Option<i64> = conn
                 .prepare_cached("SELECT state FROM fp_item WHERE item_id = ?1")?
                 .query_row([item_id], |r| r.get(0))
@@ -3419,6 +3494,62 @@ mod tests {
     }
 
     // ── the schema contract with the extension ──────────────────────────────────────────────────
+
+    /// DBSYNC-122: a database from before `remote_seq` gains it with every row counted as changed on
+    /// Dropbox at its current stamp, so a folder delete refuses more after the upgrade, never less. So does
+    /// every row an older build stamped while it ran on this database in between.
+    ///
+    /// Proof this test can fail: leaving the column at its default 0, or repairing only when the column
+    /// is added.
+    #[test]
+    fn rows_stamped_by_a_build_without_remote_seq_count_as_changed_on_dropbox() {
+        let conn = Connection::open_in_memory().unwrap();
+        let old = SCHEMA_SQL
+            .replace(
+                "changed_seq INTEGER NOT NULL,\n    remote_seq INTEGER NOT NULL DEFAULT 0",
+                "changed_seq INTEGER NOT NULL",
+            )
+            .replace(
+                "populated INTEGER NOT NULL CHECK (populated IN (0, 1)),\n    remote_through INTEGER NOT NULL DEFAULT 0",
+                "populated INTEGER NOT NULL CHECK (populated IN (0, 1))",
+            );
+        assert!(
+            !old.contains("remote_"),
+            "sanity: the old schema has neither column"
+        );
+        conn.execute_batch(&old).unwrap();
+        conn.execute_batch(
+            "INSERT INTO fp_state(id, schema_version, generation, seq, min_valid_seq, populated)
+             VALUES (1, 1, 7, 42, 0, 1);
+             INSERT INTO fp_identity(item_id, dropbox_id, created_at) VALUES (1, 'id:A', 'now');
+             INSERT INTO fp_item(item_id, parent_item, path_lower, name, is_folder, size_bytes,
+                 modified_ts, content_hash, rev, content_version, meta_version, state, changed_seq)
+             VALUES (1, 0, '/a', 'a', 1, 0, 0, '', '', x'00', x'00', 0, 42);",
+        )
+        .unwrap();
+        let remote = || -> i64 {
+            conn.query_row(
+                "SELECT remote_seq FROM fp_item WHERE item_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        migrate(&conn).unwrap();
+        assert_eq!(remote(), 42, "upgraded");
+        migrate(&conn).unwrap();
+        assert_eq!(remote(), 42, "idempotent");
+
+        // An older build runs on the upgraded database: it stamps without knowing `remote_seq`.
+        conn.execute_batch(
+            "UPDATE fp_state SET seq = 43 WHERE id = 1;
+             UPDATE fp_item SET changed_seq = 43 WHERE item_id = 1;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(remote(), 43, "what the older build stamped is repaired");
+    }
 
     fn normalized_schema(conn: &Connection) -> Vec<String> {
         let mut stmt = conn
@@ -5256,14 +5387,18 @@ mod tests {
 
     // ── the guards that remain ──────────────────────────────────────────────────────────────────
 
-    /// Counts every write to `fp_item` (insert, update, delete) in a table the test can read, through
-    /// triggers, so "a restated row writes nothing" is a number and not a belief.
+    /// Counts every write of a row's data to `fp_item` (insert, update, delete) in a table the test can
+    /// read, through triggers, so "a restated row writes nothing" is a number and not a belief. The
+    /// end-of-writer copy into `remote_seq` (DBSYNC-122) restates what the row's own write already stamped,
+    /// so it is not counted; the copy runs only when something was stamped.
     fn count_item_writes(db: &Db) {
         let conn = db.write.lock().unwrap();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS wlog(k INTEGER);
              CREATE TRIGGER IF NOT EXISTS wlog_i AFTER INSERT ON fp_item BEGIN INSERT INTO wlog VALUES (1); END;
-             CREATE TRIGGER IF NOT EXISTS wlog_u AFTER UPDATE ON fp_item BEGIN INSERT INTO wlog VALUES (2); END;
+             CREATE TRIGGER IF NOT EXISTS wlog_u AFTER UPDATE OF item_id, parent_item, path_lower, name,
+                 is_folder, size_bytes, modified_ts, content_hash, rev, content_version, meta_version,
+                 downloaded, state, changed_seq ON fp_item BEGIN INSERT INTO wlog VALUES (2); END;
              CREATE TRIGGER IF NOT EXISTS wlog_d AFTER DELETE ON fp_item BEGIN INSERT INTO wlog VALUES (3); END;",
         )
         .unwrap();
