@@ -391,6 +391,8 @@ there. Nothing is queued on the host: a failure answers the system, which retrie
     - The echo of an own write that Dropbox reports differently is a change from Dropbox: for example, a
       file moved with its folder takes a new `rev`. That delta signals, so it falls under *confirmed one
       call late*.
+    - So is an echo that reaches the projection before the write records its answer: the delta writer
+      stamps the row first. It costs the same one extra refusal.
   - *Order against the breaker.* The check runs before the mass-deletion breaker, so a folder refused there
     neither asks the user nor counts toward the next burst. It runs again once the delete is admitted, for a
     change that landed while the user answered. A refusal at that point has already been counted.

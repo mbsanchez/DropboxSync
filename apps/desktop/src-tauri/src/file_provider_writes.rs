@@ -2005,6 +2005,31 @@ mod tests {
         }
     }
 
+    /// Re-review of #245: a change from Dropbox the anchor already covers is one Finder showed. Here it is
+    /// the folder's own row, renamed on Dropbox and stamped at exactly the confirmed sequence.
+    ///
+    /// Proof this test can fail: comparing the folder's own stamp with `>=` refuses it.
+    #[test]
+    fn a_folder_changed_on_dropbox_at_the_anchor_is_deleted() {
+        let (_dir, db) = db();
+        let folder = docs(&db);
+        db.project_delta(&[entry("folder", "/Papers", "id:D")])
+            .unwrap();
+        assert_eq!(
+            db.projection_item_id("/papers"),
+            Some(folder),
+            "the rename landed"
+        );
+        let seen = seen_now(&db);
+        let fake = Fake::answering_all(vec![Ok(entry("folder", "/Papers", "id:D"))]);
+
+        assert_eq!(
+            delete(&db, &fake, folder, "", Some(seen)),
+            WriteOutcome::Deleted
+        );
+        assert_eq!(*fake.paths.borrow(), vec!["delete /Papers -".to_string()]);
+    }
+
     /// CTO review of #245: a write Finder made does not hide a change Dropbox made after it, to the same
     /// item or another one in the folder.
     ///
