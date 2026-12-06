@@ -19,6 +19,7 @@ export function useSyncDashboard(pushLog: (line: string) => void) {
   const [conflicts, setConflicts] = useState<SyncConflict[]>([]);
   const [massDeletePaused, setMassDeletePaused] = useState(false);
   const [massDeleteRestorable, setMassDeleteRestorable] = useState(false);
+  const [cutoverNotice, setCutoverNotice] = useState<string | null>(null);
   const prevSyncRunningRef = useRef(false);
 
   const refreshDashboard = useCallback(async () => {
@@ -29,6 +30,7 @@ export function useSyncDashboard(pushLog: (line: string) => void) {
       setConflicts(dashboard.conflicts);
       setMassDeletePaused(dashboard.massDeletePaused);
       setMassDeleteRestorable(dashboard.massDeleteRestorable);
+      setCutoverNotice(dashboard.cutoverNotice ?? null);
     } catch (e) {
       pushLog(`Dashboard refresh failed: ${String(e)}`);
     }
@@ -80,6 +82,15 @@ export function useSyncDashboard(pushLog: (line: string) => void) {
       pushLog("Refused the pending deletions; Finder will restore the files.");
     } catch (error) {
       pushLog(`Refuse pending deletions error: ${String(error)}`);
+    }
+    await refreshDashboard();
+  }, [pushLog, refreshDashboard]);
+
+  const dismissCutoverNotice = useCallback(async () => {
+    try {
+      await invoke("dismiss_cutover_notice");
+    } catch (error) {
+      pushLog(`Dismiss notice error: ${String(error)}`);
     }
     await refreshDashboard();
   }, [pushLog, refreshDashboard]);
@@ -173,6 +184,8 @@ export function useSyncDashboard(pushLog: (line: string) => void) {
     conflicts,
     massDeletePaused,
     massDeleteRestorable,
+    cutoverNotice,
+    dismissCutoverNotice,
     rejectPendingDeletions,
     refreshDashboard,
     // One-shot immediate dashboard fetch (same fetch logic as refreshDashboard),

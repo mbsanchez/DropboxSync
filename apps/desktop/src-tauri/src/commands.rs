@@ -632,7 +632,19 @@ pub fn get_sync_dashboard(state: tauri::State<AppState>) -> Result<SyncDashboard
         conflicts,
         mass_delete_paused,
         mass_delete_restorable,
+        cutover_notice: state
+            .db
+            .get_app_config(crate::storage::db::CUTOVER_NOTICE_KEY)?,
     })
+}
+
+/// Drops the cutover's notice about local changes that never reached Dropbox (DBSYNC-121).
+#[tauri::command]
+pub fn dismiss_cutover_notice(state: tauri::State<AppState>) -> Result<(), String> {
+    state
+        .db
+        .delete_app_config(crate::storage::db::CUTOVER_NOTICE_KEY)?;
+    Ok(())
 }
 
 /// Reset all permanently-failed jobs back to `queued` so the next tick retries them.

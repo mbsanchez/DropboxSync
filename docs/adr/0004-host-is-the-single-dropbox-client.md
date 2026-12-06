@@ -126,7 +126,7 @@ whose add or location failed keeps showing, with its error.
 - **Disconnecting Dropbox removes the domain** (`PreserveDirtyUserData`): the system deletes what was downloaded
   and keeps what was changed and never synced. Connecting again goes through *Start* again.
 - **A Mac that used the sync folder** forgets it at the first launch of a cutover build, with what the folder
-  pipeline knew (`forget_folder_state`). The domain's state stays: the projection, the pins and the delta
+  pipeline knew (`forget_sync_folder_reporting`, which also lists and keeps a notice about the local changes it drops, DBSYNC-121). The domain's state stays: the projection, the pins and the delta
   cursor. The folder stays on disk untouched; nothing is copied or migrated (ADR-0003, *The folder relocation
   copies nothing*).
 - Launch, *Start* and a disconnect's removal take one lock and read the breadcrumb under it, so a removal still

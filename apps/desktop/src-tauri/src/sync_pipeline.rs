@@ -1937,15 +1937,21 @@ pub(crate) fn finder_question_on_screen(state: &AppState) -> AppResult<bool> {
 /// Drops what the sync folder's breaker held, for a build without that pipeline (DBSYNC-98). Nothing
 /// else clears it there, since the scan and the sweep that would are off, and a question left held would
 /// keep the Finder one off screen for good (CTO review of #240).
+/// Every key is tried even when one fails; the first error is returned.
 pub(crate) fn forget_sync_folder_breaker(db: &crate::storage::db::Db) -> AppResult<()> {
+    let mut first = Ok(());
     for key in [
         MASS_DELETE_BLOCKED_SCAN_KEY,
         MASS_DELETE_BLOCKED_REMOTE_KEY,
         MASS_DELETE_OVERRIDE_KEY,
     ] {
-        db.delete_app_config(key)?;
+        if let Err(e) = db.delete_app_config(key) {
+            if first.is_ok() {
+                first = Err(e);
+            }
+        }
     }
-    Ok(())
+    first
 }
 
 /// Whether the sync folder's scan or the remote sweep holds deletions.

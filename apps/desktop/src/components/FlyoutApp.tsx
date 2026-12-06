@@ -376,6 +376,8 @@ function FlyoutApp() {
     conflicts,
     massDeletePaused,
     massDeleteRestorable,
+    cutoverNotice,
+    dismissCutoverNotice,
     refreshDashboardNow,
     retryFailedJobs,
     resolveConflict,
@@ -665,6 +667,23 @@ function FlyoutApp() {
                   className="flyout-btn"
                   onClick={() => setSuggestFinderRestart(false)}
                 >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {cutoverNotice && (
+          <div className="flyout-banner mass-delete-banner" role="alert">
+            <div className="mass-delete-banner-icon" aria-hidden="true">
+              <EventIcon kind="conflict" />
+            </div>
+            <div className="mass-delete-banner-body">
+              <h3>Some changes were not sent to Dropbox</h3>
+              <p>{cutoverNotice}</p>
+              <div className="mass-delete-banner-actions">
+                <button type="button" className="flyout-btn" onClick={() => void dismissCutoverNotice()}>
                   Dismiss
                 </button>
               </div>

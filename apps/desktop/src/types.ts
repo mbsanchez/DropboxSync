@@ -77,6 +77,9 @@ export type SyncDashboard = {
   /** DBSYNC-95: the held deletions were made in Finder, so they can also be refused
    *  (`reject_pending_deletions`), which restores the files. */
   massDeleteRestorable: boolean;
+  /** DBSYNC-121: the cutover dropped local changes from the old sync folder; shown until
+   *  `dismiss_cutover_notice`. */
+  cutoverNotice: string | null;
 };
 
 export type RemoteEntry = {

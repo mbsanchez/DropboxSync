@@ -32,11 +32,11 @@ pub(crate) fn sidecar_pipeline() -> bool {
     }
 }
 
-/// A sync folder the cutover forgot, and how many of its local changes never reached Dropbox.
+/// A sync folder the cutover forgot, and the local changes from it that never reached Dropbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ForgottenFolder {
     pub(crate) path: String,
-    pub(crate) unsent: u64,
+    pub(crate) unsent: crate::storage::db::UnsentChanges,
 }
 
 /// Forgets a sync folder when this build has no pipeline to use it: an install from before the cutover
@@ -45,10 +45,10 @@ pub(crate) struct ForgottenFolder {
 /// a Mac that ran both before the cutover still needs. The folder itself stays on disk, untouched: no
 /// migration or copy (DBSYNC-98).
 ///
-/// The local changes still queued from the folder are dropped with its state, so they are counted first
-/// and returned: the caller tells the user (DBSYNC-121). The folder's mass-deletion breaker goes on every
-/// launch, folder or not, because nothing else clears it without the pipeline; a failure to clear it is
-/// logged and does not keep the folder.
+/// The local changes still queued from the folder are dropped with its state, so they are listed in the
+/// same transaction and a notice about them is kept until the user dismisses it (DBSYNC-121). The
+/// folder's mass-deletion breaker goes on every launch, folder or not, because nothing else clears it
+/// without the pipeline; a failure to clear it is logged and does not keep the folder.
 pub(crate) fn forget_sync_folder(
     db: &crate::storage::db::Db,
 ) -> crate::error::AppResult<Option<ForgottenFolder>> {
@@ -58,32 +58,52 @@ pub(crate) fn forget_sync_folder(
     if let Err(e) = crate::sync_pipeline::forget_sync_folder_breaker(db) {
         tracing::error!(error = %e, "could not clear the sync folder's deletion hold; forgetting the folder anyway");
     }
-    let Some(path) = db.get_sync_folder()? else {
-        return Ok(None);
-    };
-    let unsent = db.count_unsent_folder_changes()?;
-    db.forget_folder_state()?;
-    db.clear_sync_folder()?;
-    Ok(Some(ForgottenFolder { path, unsent }))
+    Ok(db
+        .forget_sync_folder_reporting(unsent_notice)?
+        .map(|(path, unsent)| ForgottenFolder { path, unsent }))
 }
 
 /// What the user is told after a cutover that dropped local changes, or `None` when nothing was dropped.
-pub(crate) fn unsent_notice(forgotten: &ForgottenFolder) -> Option<(String, String)> {
-    if forgotten.unsent == 0 {
-        return None;
+pub(crate) fn unsent_notice(
+    folder: &str,
+    unsent: &crate::storage::db::UnsentChanges,
+) -> Option<String> {
+    fn plural(n: usize, one: &str, many: &str) -> String {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {many}")
+        }
     }
-    let changes = if forgotten.unsent == 1 {
-        "1 change".to_string()
-    } else {
-        format!("{} changes", forgotten.unsent)
-    };
-    Some((
-        "Some changes were not sent to Dropbox".to_string(),
-        format!(
-            "{changes} in your old sync folder never reached Dropbox. The folder is still at {}: copy those files into Dropbox in Finder to send them.",
-            forgotten.path
-        ),
-    ))
+    fn some(paths: &[String]) -> String {
+        const SHOWN: usize = 5;
+        let mut listed = paths
+            .iter()
+            .take(SHOWN)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if paths.len() > SHOWN {
+            listed.push_str(&format!(" and {} more", paths.len() - SHOWN));
+        }
+        listed
+    }
+    let mut parts = Vec::new();
+    if !unsent.uploads.is_empty() {
+        parts.push(format!(
+            "{} in your old sync folder never reached Dropbox ({}). They are still in {folder}: copy them into Dropbox in Finder to upload them.",
+            plural(unsent.uploads.len(), "changed file", "changed files"),
+            some(&unsent.uploads)
+        ));
+    }
+    if !unsent.deletes_and_moves.is_empty() {
+        parts.push(format!(
+            "{} made there never reached Dropbox ({}), so those items are still in Dropbox as they were.",
+            plural(unsent.deletes_and_moves.len(), "delete or move", "deletes or moves"),
+            some(&unsent.deletes_and_moves)
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 /// Runs `f` with the pipeline off on this thread, as a macOS build has it.
@@ -106,7 +126,7 @@ mod tests {
     }
 
     /// Proof this test can fail: dropping the `sidecar_pipeline()` check forgets the Windows folder;
-    /// dropping `forget_folder_state` keeps the row; calling `reset_sync_state` instead drops the cursor.
+    /// dropping `delete_folder_state` keeps the row; calling `reset_sync_state` instead drops the cursor.
     #[test]
     fn a_build_without_the_pipeline_forgets_the_old_folder_and_what_was_synced_from_it() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -138,55 +158,102 @@ mod tests {
         );
     }
 
-    /// DBSYNC-121: the local changes the cutover drops are counted before they go, uploads, deletes and
-    /// moves alike, whatever their state; a download or one already done is not a change the user lost.
+    /// DBSYNC-121: the local changes the cutover drops are listed before they go: uploads, deletes and
+    /// moves whose newest job for the path is unfinished or failed. Work coming from Dropbox, a job done,
+    /// and a failed upload a later one replaced are not changes the user lost. The notice is kept.
     ///
-    /// Proof this test can fail: counting after `forget_folder_state` gives 0; counting every job gives 6.
+    /// Proof this test can fail: listing after the forget gives nothing; counting every row counts the
+    /// replaced failures of `f.txt` and the downloads.
     #[test]
-    fn the_cutover_counts_the_local_changes_it_drops() {
+    fn the_cutover_lists_the_local_changes_it_drops_and_keeps_a_notice() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db = crate::storage::db::Db::new_at(&tmp.path().join("app.db")).expect("db");
         db.set_sync_folder("/Users/me/DropboxSync").unwrap();
-        db.enqueue_job("upload", Some("a.txt"), Some("a.txt"))
-            .unwrap();
-        db.enqueue_job("delete", None, Some("b.txt")).unwrap();
-        db.enqueue_job("move", Some("c.txt"), Some("d.txt"))
-            .unwrap();
-        db.enqueue_job("download", None, Some("e.txt")).unwrap();
-        db.enqueue_job("upload", Some("f.txt"), Some("f.txt"))
-            .unwrap();
-        let id_of = |target: &str| {
+        let newest = |target: &str| {
             db.list_recent_jobs(100)
                 .unwrap()
                 .into_iter()
-                .find(|j| j.target_path.as_deref() == Some(target))
+                .filter(|j| j.target_path.as_deref() == Some(target))
+                .map(|j| j.id)
+                .max()
                 .unwrap()
-                .id
         };
-        db.mark_job_completed(id_of("f.txt")).unwrap();
-        db.mark_job_failed(id_of("b.txt"), 5, Some("gave up"))
+        db.enqueue_job("upload", Some("a.txt"), Some("a.txt"))
             .unwrap();
+        db.enqueue_job("delete", None, Some("b.txt")).unwrap();
+        db.mark_job_failed(newest("b.txt"), 5, Some("gave up"))
+            .unwrap();
+        db.enqueue_job("move", Some("c.txt"), Some("d.txt"))
+            .unwrap();
+        db.enqueue_job("download", None, Some("e.txt")).unwrap();
+        db.enqueue_job("local_delete", None, Some("h.txt")).unwrap();
+        db.enqueue_job("hydrate_cloudsc", None, None).unwrap();
+        for _ in 0..2 {
+            db.enqueue_job("upload", Some("f.txt"), Some("f.txt"))
+                .unwrap();
+            db.mark_job_failed(newest("f.txt"), 5, Some("gave up"))
+                .unwrap();
+        }
+        db.enqueue_job("upload", Some("f.txt"), Some("f.txt"))
+            .unwrap();
+        db.mark_job_completed(newest("f.txt")).unwrap();
         db.enqueue_job("upload", Some("g.txt"), Some("g.txt"))
             .unwrap();
 
         let forgotten =
             super::without_sidecar_pipeline(|| super::forget_sync_folder(&db).unwrap()).unwrap();
 
-        assert_eq!(
-            forgotten,
-            super::ForgottenFolder {
-                path: "/Users/me/DropboxSync".into(),
-                unsent: 4
-            }
+        assert_eq!(forgotten.path, "/Users/me/DropboxSync");
+        assert_eq!(forgotten.unsent.uploads, vec!["a.txt", "g.txt"]);
+        assert_eq!(forgotten.unsent.deletes_and_moves, vec!["b.txt", "d.txt"]);
+        let notice = db
+            .get_app_config(crate::storage::db::CUTOVER_NOTICE_KEY)
+            .unwrap()
+            .expect("the notice is kept");
+        assert!(
+            notice.starts_with("2 changed files in your old sync folder"),
+            "{notice}"
         );
-        let (_, body) = super::unsent_notice(&forgotten).unwrap();
-        assert!(body.starts_with("4 changes"), "{body}");
-        assert!(body.contains("/Users/me/DropboxSync"), "{body}");
+        assert!(notice.contains("(a.txt, g.txt)"), "{notice}");
+        assert!(notice.contains("/Users/me/DropboxSync"), "{notice}");
+        assert!(notice.contains("2 deletes or moves made there"), "{notice}");
+        assert_eq!(db.get_sync_folder().unwrap(), None);
+    }
+
+    /// DBSYNC-121: nothing dropped, nothing to tell; and the list is cut short in the notice.
+    #[test]
+    fn the_notice_is_only_for_dropped_changes_and_stays_short() {
+        let mut unsent = crate::storage::db::UnsentChanges::default();
+        assert_eq!(super::unsent_notice("/f", &unsent), None);
+        unsent.uploads = (1..=7).map(|n| format!("{n}.txt")).collect();
+        let notice = super::unsent_notice("/f", &unsent).unwrap();
+        assert!(
+            notice.contains("(1.txt, 2.txt, 3.txt, 4.txt, 5.txt and 2 more)"),
+            "{notice}"
+        );
+        assert!(!notice.contains("delete"), "{notice}");
+    }
+
+    /// DBSYNC-121: one transaction. A failure after the jobs are read leaves the folder, its jobs and
+    /// no notice, so the next launch reports them instead of finding nothing.
+    ///
+    /// Proof this test can fail: committing the forget before the failing write keeps no jobs.
+    #[test]
+    fn a_failed_forget_keeps_the_folder_and_its_changes_for_the_next_launch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = crate::storage::db::Db::new_at(&tmp.path().join("app.db")).expect("db");
+        db.set_sync_folder("/Users/me/DropboxSync").unwrap();
+        db.enqueue_job("upload", Some("a.txt"), Some("a.txt"))
+            .unwrap();
+        db.make_app_config_deletes_fail_for("sync_folder");
+
+        assert!(super::without_sidecar_pipeline(|| super::forget_sync_folder(&db)).is_err());
+
+        assert!(db.get_sync_folder().unwrap().is_some());
+        assert_eq!(db.list_recent_jobs(10).unwrap().len(), 1);
         assert_eq!(
-            super::unsent_notice(&super::ForgottenFolder {
-                unsent: 0,
-                ..forgotten
-            }),
+            db.get_app_config(crate::storage::db::CUTOVER_NOTICE_KEY)
+                .unwrap(),
             None
         );
     }
@@ -201,6 +268,8 @@ mod tests {
         db.set_sync_folder("/Users/me/DropboxSync").unwrap();
         db.upsert_local_file("a.txt", "h", 1, 0).unwrap();
         db.set_app_config("mass_delete_blocked_scan", "1").unwrap();
+        db.set_app_config("mass_delete_blocked_remote", "1")
+            .unwrap();
         db.make_app_config_deletes_fail_for("mass_delete_blocked_scan");
 
         let forgotten = super::without_sidecar_pipeline(|| super::forget_sync_folder(&db));
@@ -214,6 +283,11 @@ mod tests {
                 .as_deref(),
             Some("1"),
             "the sabotaged clear really failed"
+        );
+        assert_eq!(
+            db.get_app_config("mass_delete_blocked_remote").unwrap(),
+            None,
+            "the keys after it are still cleared"
         );
     }
 

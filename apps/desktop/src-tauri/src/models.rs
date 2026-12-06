@@ -24,6 +24,9 @@ pub(crate) struct SyncDashboard {
     /// DBSYNC-95: the held deletions were made in Finder, so they can also be refused, which restores
     /// the files (`reject_pending_deletions`).
     pub mass_delete_restorable: bool,
+    /// DBSYNC-121: the cutover dropped local changes from the old sync folder; shown until dismissed
+    /// (`dismiss_cutover_notice`).
+    pub cutover_notice: Option<String>,
 }
 
 #[derive(Serialize)]

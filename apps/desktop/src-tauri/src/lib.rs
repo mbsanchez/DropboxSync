@@ -207,25 +207,27 @@ pub fn run() {
         panic!("failed to initialize sqlite db: {e}");
     });
     // DBSYNC-98: a macOS install from before the cutover forgets its sync folder before anything reads it.
-    // DBSYNC-121: local changes it dropped are logged here and shown once the app can notify.
-    let cutover_notice = match platform::forget_sync_folder(&db) {
+    // DBSYNC-121: the local changes it dropped are logged here by path; the notice about them is kept in
+    // the database, notified once the app can, and shown in the flyout until dismissed.
+    match platform::forget_sync_folder(&db) {
         Ok(Some(forgotten)) => {
-            if forgotten.unsent > 0 {
-                tracing::warn!(
-                    unsent = forgotten.unsent,
-                    "forgot the sync folder: this build keeps the files in Finder; local changes from the folder were never sent to Dropbox"
-                );
-            } else {
+            let u = &forgotten.unsent;
+            if u.uploads.is_empty() && u.deletes_and_moves.is_empty() {
                 tracing::info!("forgot the sync folder: this build keeps the files in Finder");
+            } else {
+                tracing::warn!(
+                    folder = %forgotten.path,
+                    uploads = u.uploads.len(),
+                    deletes_and_moves = u.deletes_and_moves.len(),
+                    unsent_uploads = ?u.uploads.iter().take(50).collect::<Vec<_>>(),
+                    unsent_deletes_and_moves = ?u.deletes_and_moves.iter().take(50).collect::<Vec<_>>(),
+                    "forgot the sync folder: local changes from it were never sent to Dropbox"
+                );
             }
-            platform::unsent_notice(&forgotten)
         }
-        Ok(None) => None,
-        Err(e) => {
-            tracing::error!(error = %e, "could not forget the sync folder");
-            None
-        }
-    };
+        Ok(None) => {}
+        Err(e) => tracing::error!(error = %e, "could not forget the sync folder"),
+    }
     let mut sync_engine = SyncEngine::new();
     if let Ok(Some(folder)) = db.get_sync_folder() {
         sync_engine.set_tracked_path(folder);
@@ -288,7 +290,7 @@ pub fn run() {
     }
 
     let app = builder
-        .setup(move |app| {
+        .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_dock_visibility(false);
 
@@ -496,8 +498,12 @@ pub fn run() {
             // `dropbox_transfer::emit_upload_progress` to emit `upload-progress` events
             // from background sync work. Not duplicated in `start_background_scheduler`.
             let _ = crate::state::APP_HANDLE.set(app.handle().clone());
-            if let Some((title, body)) = &cutover_notice {
-                crate::sharing::notify(title, body);
+            if let Some(state) = app.try_state::<crate::state::AppState>() {
+                if let Ok(Some(notice)) =
+                    state.db.get_app_config(crate::storage::db::CUTOVER_NOTICE_KEY)
+                {
+                    crate::sharing::notify("Some changes were not sent to Dropbox", &notice);
+                }
             }
 
             // Start the filesystem watcher for near-instant local change
@@ -533,6 +539,7 @@ pub fn run() {
             commands::set_sync_folder,
             commands::get_sync_status,
             commands::get_sync_dashboard,
+            commands::dismiss_cutover_notice,
             commands::retry_failed_jobs,
             commands::resolve_conflict,
             commands::confirm_pending_deletions,
