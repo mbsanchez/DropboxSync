@@ -88,17 +88,32 @@ pub(crate) fn unsent_notice(
         }
         listed
     }
+    // The folder is untouched since the cutover, so whether each file is still there can be looked at
+    // rather than claimed.
+    let (present, gone): (Vec<String>, Vec<String>) = unsent
+        .uploads
+        .iter()
+        .cloned()
+        .partition(|p| std::path::Path::new(folder).join(p).exists());
     let mut parts = Vec::new();
-    if !unsent.uploads.is_empty() {
+    if !present.is_empty() {
         parts.push(format!(
             "{} in your old sync folder never reached Dropbox ({}). They are still in {folder}: copy them into Dropbox in Finder to upload them.",
-            plural(unsent.uploads.len(), "changed file", "changed files"),
-            some(&unsent.uploads)
+            plural(present.len(), "changed file", "changed files"),
+            some(&present)
+        ));
+    }
+    if !gone.is_empty() {
+        parts.push(format!(
+            "{} that never reached Dropbox {} no longer in the folder ({}).",
+            plural(gone.len(), "changed file", "changed files"),
+            if gone.len() == 1 { "is" } else { "are" },
+            some(&gone)
         ));
     }
     if !unsent.deletes_and_moves.is_empty() {
         parts.push(format!(
-            "{} made there never reached Dropbox ({}), so those items are still in Dropbox as they were.",
+            "{} made there never reached Dropbox ({}), so Dropbox still has those items as they were.",
             plural(unsent.deletes_and_moves.len(), "delete or move", "deletes or moves"),
             some(&unsent.deletes_and_moves)
         ));
@@ -158,17 +173,22 @@ mod tests {
         );
     }
 
-    /// DBSYNC-121: the local changes the cutover drops are listed before they go: uploads, deletes and
-    /// moves whose newest job for the path is unfinished or failed. Work coming from Dropbox, a job done,
-    /// and a failed upload a later one replaced are not changes the user lost. The notice is kept.
+    /// DBSYNC-121: the local changes the cutover drops are listed before they go: paths whose newest
+    /// upload, delete or move is unfinished or failed. Work coming from Dropbox, a job done, a failure a
+    /// later job for the same path replaced (of any type), and a failed move the scan settled are not
+    /// changes the user lost. A move is named by both paths; an upload whose file is gone says so.
     ///
-    /// Proof this test can fail: listing after the forget gives nothing; counting every row counts the
-    /// replaced failures of `f.txt` and the downloads.
+    /// Proof this test can fail: listing after the forget gives nothing; grouping by job type too lists
+    /// `k.txt` and `New`; dropping the settled-move check lists `Old -> New`.
     #[test]
     fn the_cutover_lists_the_local_changes_it_drops_and_keeps_a_notice() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db = crate::storage::db::Db::new_at(&tmp.path().join("app.db")).expect("db");
-        db.set_sync_folder("/Users/me/DropboxSync").unwrap();
+        let folder = tmp.path().join("DropboxSync");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), b"a").unwrap();
+        let folder = folder.to_str().unwrap().to_string();
+        db.set_sync_folder(&folder).unwrap();
         let newest = |target: &str| {
             db.list_recent_jobs(100)
                 .unwrap()
@@ -197,26 +217,47 @@ mod tests {
         db.enqueue_job("upload", Some("f.txt"), Some("f.txt"))
             .unwrap();
         db.mark_job_completed(newest("f.txt")).unwrap();
+        db.enqueue_job("upload", Some("k.txt"), Some("k.txt"))
+            .unwrap();
+        db.mark_job_failed(newest("k.txt"), 5, Some("gave up"))
+            .unwrap();
+        db.enqueue_job("delete", None, Some("k.txt")).unwrap();
+        db.mark_job_completed(newest("k.txt")).unwrap();
+        db.enqueue_job("move", Some("Old"), Some("New")).unwrap();
+        db.mark_job_failed(newest("New"), 5, Some("gave up"))
+            .unwrap();
+        db.enqueue_job("upload", Some("New/x.txt"), Some("New/x.txt"))
+            .unwrap();
+        db.mark_job_completed(newest("New/x.txt")).unwrap();
         db.enqueue_job("upload", Some("g.txt"), Some("g.txt"))
             .unwrap();
 
         let forgotten =
             super::without_sidecar_pipeline(|| super::forget_sync_folder(&db).unwrap()).unwrap();
 
-        assert_eq!(forgotten.path, "/Users/me/DropboxSync");
+        assert_eq!(forgotten.path, folder);
         assert_eq!(forgotten.unsent.uploads, vec!["a.txt", "g.txt"]);
-        assert_eq!(forgotten.unsent.deletes_and_moves, vec!["b.txt", "d.txt"]);
+        assert_eq!(
+            forgotten.unsent.deletes_and_moves,
+            vec!["b.txt", "c.txt -> d.txt"]
+        );
         let notice = db
             .get_app_config(crate::storage::db::CUTOVER_NOTICE_KEY)
             .unwrap()
             .expect("the notice is kept");
+        assert!(notice.starts_with("1 changed file in your old sync folder never reached Dropbox (a.txt). They are still in"), "{notice}");
         assert!(
-            notice.starts_with("2 changed files in your old sync folder"),
+            notice.contains(
+                "1 changed file that never reached Dropbox is no longer in the folder (g.txt)."
+            ),
             "{notice}"
         );
-        assert!(notice.contains("(a.txt, g.txt)"), "{notice}");
-        assert!(notice.contains("/Users/me/DropboxSync"), "{notice}");
-        assert!(notice.contains("2 deletes or moves made there"), "{notice}");
+        assert!(
+            notice.contains(
+                "2 deletes or moves made there never reached Dropbox (b.txt, c.txt -> d.txt)"
+            ),
+            "{notice}"
+        );
         assert_eq!(db.get_sync_folder().unwrap(), None);
     }
 

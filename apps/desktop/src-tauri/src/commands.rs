@@ -632,9 +632,14 @@ pub fn get_sync_dashboard(state: tauri::State<AppState>) -> Result<SyncDashboard
         conflicts,
         mass_delete_paused,
         mass_delete_restorable,
+        // A cosmetic field: a failed read must not fail the whole dashboard.
         cutover_notice: state
             .db
-            .get_app_config(crate::storage::db::CUTOVER_NOTICE_KEY)?,
+            .get_app_config(crate::storage::db::CUTOVER_NOTICE_KEY)
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "could not read the cutover notice");
+                None
+            }),
     })
 }
 
@@ -644,6 +649,9 @@ pub fn dismiss_cutover_notice(state: tauri::State<AppState>) -> Result<(), Strin
     state
         .db
         .delete_app_config(crate::storage::db::CUTOVER_NOTICE_KEY)?;
+    state
+        .db
+        .delete_app_config(crate::storage::db::CUTOVER_NOTIFIED_KEY)?;
     Ok(())
 }
 

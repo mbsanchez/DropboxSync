@@ -55,6 +55,10 @@ pub struct RemoteFileIndexRow {
 /// until the user dismisses it (DBSYNC-121).
 pub(crate) const CUTOVER_NOTICE_KEY: &str = "cutover_unsent_notice";
 
+/// Set once the cutover notice has been notified, so the launch notification is not repeated every day;
+/// the flyout keeps showing the notice until it is dismissed (DBSYNC-121).
+pub(crate) const CUTOVER_NOTIFIED_KEY: &str = "cutover_unsent_notified";
+
 /// Local changes from the old sync folder that the cutover dropped, by path (DBSYNC-121).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UnsentChanges {
@@ -684,9 +688,11 @@ impl Db {
     /// Forgets the sync folder and everything the folder pipeline knew, and nothing else: the File Provider
     /// projection, its pins and the delta cursor stay (DBSYNC-98), since a reset would also drop every
     /// *Make Available Offline* the user had set. One transaction, and it reports
-    /// the local changes that go with it (DBSYNC-121): the uploads, and the deletes and moves, whose newest
-    /// job for that path is still queued, waiting to retry, running or failed. An older failed row that a
-    /// later job for the same path replaced is not a lost change. `notice` turns that report into the text
+    /// the local changes that go with it (DBSYNC-121): the paths whose newest upload, delete or move is
+    /// still queued, waiting to retry, running or failed. An older failed row that a later job for the same
+    /// path replaced, of any of the three types, is not a lost change; nor is a failed move whose target, or
+    /// something under it, a later job finished (the scan settled it as an upload and a delete). A move is
+    /// listed as `source -> target`, since Dropbox still has it at the source. `notice` turns that report into the text
     /// kept under [`CUTOVER_NOTICE_KEY`], written in the same transaction, so a failure anywhere leaves
     /// the folder, its jobs and no notice, and the next launch tries again. `None` when there was no folder.
     pub(crate) fn forget_sync_folder_reporting(
@@ -711,21 +717,33 @@ impl Db {
         let mut unsent = UnsentChanges::default();
         {
             let mut stmt = tx.prepare(
-                "SELECT j.job_type, COALESCE(j.target_path, j.source_path, '') FROM sync_jobs j
+                "SELECT j.job_type, j.source_path, j.target_path FROM sync_jobs j
                  JOIN (SELECT MAX(id) AS id FROM sync_jobs
-                       WHERE job_type IN ('upload','delete','move')
-                       GROUP BY job_type, target_path) newest ON newest.id = j.id
+                       WHERE job_type IN ('upload','delete','move') AND target_path IS NOT NULL
+                       GROUP BY target_path) newest ON newest.id = j.id
                  WHERE j.status IN ('queued','retry_wait','running','failed')
+                   AND NOT (j.job_type = 'move' AND EXISTS (
+                       SELECT 1 FROM sync_jobs later
+                       WHERE later.id > j.id AND later.status = 'done'
+                         AND (later.target_path = j.target_path
+                              OR substr(later.target_path, 1, length(j.target_path) + 1) = j.target_path || '/')))
                  ORDER BY j.target_path",
             )?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
             for row in rows {
-                let (kind, path) = row?;
-                if kind == "upload" {
-                    unsent.uploads.push(path);
-                } else {
-                    unsent.deletes_and_moves.push(path);
+                let (kind, source, target) = row?;
+                match (kind.as_str(), source) {
+                    ("upload", _) => unsent.uploads.push(target),
+                    ("move", Some(source)) => unsent
+                        .deletes_and_moves
+                        .push(format!("{source} -> {target}")),
+                    _ => unsent.deletes_and_moves.push(target),
                 }
             }
         }

@@ -207,8 +207,9 @@ pub fn run() {
         panic!("failed to initialize sqlite db: {e}");
     });
     // DBSYNC-98: a macOS install from before the cutover forgets its sync folder before anything reads it.
-    // DBSYNC-121: the local changes it dropped are logged here by path; the notice about them is kept in
-    // the database, notified once the app can, and shown in the flyout until dismissed.
+    // DBSYNC-121: the local changes it dropped are logged here (the first 50 paths of each kind); the
+    // notice about them is kept in the database, notified once at the next launch setup, and shown in
+    // the flyout until dismissed.
     match platform::forget_sync_folder(&db) {
         Ok(Some(forgotten)) => {
             let u = &forgotten.unsent;
@@ -499,10 +500,15 @@ pub fn run() {
             // from background sync work. Not duplicated in `start_background_scheduler`.
             let _ = crate::state::APP_HANDLE.set(app.handle().clone());
             if let Some(state) = app.try_state::<crate::state::AppState>() {
-                if let Ok(Some(notice)) =
-                    state.db.get_app_config(crate::storage::db::CUTOVER_NOTICE_KEY)
+                use crate::storage::db::{CUTOVER_NOTICE_KEY, CUTOVER_NOTIFIED_KEY};
+                let notified = state.db.get_app_config(CUTOVER_NOTIFIED_KEY).ok().flatten();
+                if let (Ok(Some(notice)), None) =
+                    (state.db.get_app_config(CUTOVER_NOTICE_KEY), notified)
                 {
                     crate::sharing::notify("Some changes were not sent to Dropbox", &notice);
+                    if let Err(e) = state.db.set_app_config(CUTOVER_NOTIFIED_KEY, "1") {
+                        tracing::warn!(error = %e, "could not record that the cutover notice was notified");
+                    }
                 }
             }
 
