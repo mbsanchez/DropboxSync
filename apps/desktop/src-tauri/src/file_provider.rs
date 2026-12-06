@@ -161,12 +161,20 @@ pub(crate) fn reconcile(crumb: &impl Breadcrumb, ops: &impl DomainOps) -> Outcom
         }
     };
     let action = decide_domain_action(present, registered);
-    tracing::info!(
-        breadcrumb = present,
-        registered,
-        ?action,
-        "File Provider startup decision"
-    );
+    // DBSYNC-121: with the breadcrumb set the system is not asked, so no `registered` is logged: a
+    // `registered=false` there read as a failure on a healthy start.
+    if present {
+        tracing::info!(
+            ?action,
+            "File Provider startup: the domain is on, making sure it is added"
+        );
+    } else {
+        tracing::info!(
+            registered,
+            ?action,
+            "File Provider startup: the domain is off"
+        );
+    }
     match action {
         DomainAction::None => Outcome::Untouched,
         DomainAction::Add => match ops.add() {

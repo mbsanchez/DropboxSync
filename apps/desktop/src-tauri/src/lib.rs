@@ -207,11 +207,25 @@ pub fn run() {
         panic!("failed to initialize sqlite db: {e}");
     });
     // DBSYNC-98: a macOS install from before the cutover forgets its sync folder before anything reads it.
-    match platform::forget_sync_folder(&db) {
-        Ok(true) => tracing::info!("forgot the sync folder: this build keeps the files in Finder"),
-        Ok(false) => {}
-        Err(e) => tracing::error!(error = %e, "could not forget the sync folder"),
-    }
+    // DBSYNC-121: local changes it dropped are logged here and shown once the app can notify.
+    let cutover_notice = match platform::forget_sync_folder(&db) {
+        Ok(Some(forgotten)) => {
+            if forgotten.unsent > 0 {
+                tracing::warn!(
+                    unsent = forgotten.unsent,
+                    "forgot the sync folder: this build keeps the files in Finder; local changes from the folder were never sent to Dropbox"
+                );
+            } else {
+                tracing::info!("forgot the sync folder: this build keeps the files in Finder");
+            }
+            platform::unsent_notice(&forgotten)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::error!(error = %e, "could not forget the sync folder");
+            None
+        }
+    };
     let mut sync_engine = SyncEngine::new();
     if let Ok(Some(folder)) = db.get_sync_folder() {
         sync_engine.set_tracked_path(folder);
@@ -274,7 +288,7 @@ pub fn run() {
     }
 
     let app = builder
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_dock_visibility(false);
 
@@ -482,6 +496,9 @@ pub fn run() {
             // `dropbox_transfer::emit_upload_progress` to emit `upload-progress` events
             // from background sync work. Not duplicated in `start_background_scheduler`.
             let _ = crate::state::APP_HANDLE.set(app.handle().clone());
+            if let Some((title, body)) = &cutover_notice {
+                crate::sharing::notify(title, body);
+            }
 
             // Start the filesystem watcher for near-instant local change
             // detection (DBSYNC-29); best-effort — the 5-min fallback scan

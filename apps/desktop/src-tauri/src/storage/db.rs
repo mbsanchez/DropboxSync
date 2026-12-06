@@ -686,6 +686,33 @@ impl Db {
 
     /// Removes one `app_config` key; a key that is not there is not an error. Used by the File
     /// Provider breadcrumb (DBSYNC-95), whose absence means "no domain was registered".
+    /// Local changes from the sync folder that never reached Dropbox: uploads, deletes and moves still
+    /// queued, waiting to retry, running, or failed (DBSYNC-121). Counted before the cutover forgets them.
+    pub fn count_unsent_folder_changes(&self) -> AppResult<u64> {
+        let conn = self
+            .read
+            .lock()
+            .map_err(|_| AppError::Storage("db read lock poisoned".into()))?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sync_jobs WHERE job_type IN ('upload','delete','move') \
+             AND status IN ('queued','retry_wait','running','failed')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as u64)
+    }
+
+    /// Test hook: makes every later delete of the `app_config` row `key` fail.
+    #[cfg(test)]
+    pub(crate) fn make_app_config_deletes_fail_for(&self, key: &str) {
+        let conn = self.write.lock().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER sabotage_config BEFORE DELETE ON app_config WHEN OLD.key = '{key}'
+               BEGIN SELECT RAISE(ABORT, 'sabotaged'); END;"
+        ))
+        .unwrap();
+    }
+
     pub fn delete_app_config(&self, key: &str) -> AppResult<()> {
         let conn = self
             .write
