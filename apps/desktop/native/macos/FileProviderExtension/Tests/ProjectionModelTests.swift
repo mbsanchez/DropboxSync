@@ -51,6 +51,25 @@ struct ProjectionTests {
         check("other generation", anchor.isExpired(against: head(generation: 8)))
         check("below min_valid_seq", ProjectionAnchor(generation: 7, seq: 49).isExpired(against: head()))
         check("past the head", ProjectionAnchor(generation: 7, seq: 101).isExpired(against: head()))
+
+        // DBSYNC-122: what a folder delete carries.
+        var saved: [Data] = []
+        let confirmed = ConfirmedAnchor(save: { saved.append($0) })
+        check("nothing confirmed yet", confirmed.value == nil)
+        confirmed.confirm(ProjectionAnchor(generation: 7, seq: 60))
+        check("confirmed", confirmed.value == ProjectionAnchor(generation: 7, seq: 60))
+        check("and saved", saved == [ProjectionAnchor(generation: 7, seq: 60).encoded])
+        confirmed.confirm(ProjectionAnchor(generation: 7, seq: 60))
+        check("the same anchor again is not saved again", saved.count == 1)
+        confirmed.confirm(ProjectionAnchor(generation: 7, seq: 40))
+        check("a lower anchor is where the system resumes, so it is what Finder shows",
+              confirmed.value == ProjectionAnchor(generation: 7, seq: 40))
+        confirmed.confirm(ProjectionAnchor(generation: 8, seq: 5))
+        check("a new generation replaces it", confirmed.value == ProjectionAnchor(generation: 8, seq: 5))
+        let relaunched = ConfirmedAnchor(load: { saved.last })
+        check("a relaunch reads the last one saved", relaunched.value == ProjectionAnchor(generation: 8, seq: 5))
+        check("an anchor of another format reads as none",
+              ConfirmedAnchor(load: { Data("v0.8.5".utf8) }).value == nil)
     }
 
     static func itemFormat() {

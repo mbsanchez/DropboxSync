@@ -261,7 +261,9 @@ fn keep_both(
         Err(e) => return failed("conflicted copy", &e),
     };
     let copy = landed.path_display.clone().unwrap_or(copy);
-    if let WriteOutcome::Failed(f) = record(db, &landed) {
+    // Recorded as a change from Dropbox, not as the extension's own: the system was never handed the copy,
+    // so until Finder shows it, a delete of its folder must not take it (DBSYNC-122).
+    if let WriteOutcome::Failed(f) = record_as(db, &landed, false) {
         return WriteOutcome::Failed(f);
     }
     // The copy is an item the system was never handed: the answer is Dropbox's version, and the copy's
@@ -293,13 +295,28 @@ fn conflicted_copy_path(path: &str, now: chrono::DateTime<chrono::Utc>) -> Strin
     format!("{parent}/{named}")
 }
 
+/// The last sync anchor the system confirmed, which a delete carries and the host reads for a folder
+/// (DBSYNC-122): the system hands an anchor back to the working set's `enumerateChanges` only once it
+/// applied the changes up to it, so everything at or below `seq` is what Finder shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct Seen {
+    pub generation: i64,
+    pub seq: i64,
+}
+
 /// [`delete`], behind the breaker: what the item weighs is the files it takes with it.
 pub(crate) fn delete_guarded(
     state: &crate::state::AppState,
     dropbox: &dyn DropboxWrites,
     item_id: i64,
     base_version: &str,
+    seen: Option<Seen>,
 ) -> WriteOutcome {
+    // Before the breaker: a folder refused here must not ask the user about a mass deletion, nor count its
+    // files toward the next burst when the user deletes it again.
+    if let Some(refused) = refuse_unseen_folder(&state.db, item_id, seen) {
+        return refused;
+    }
     let (weight, tracked) = match state.db.projection_delete_weight(item_id) {
         Ok(counts) => counts,
         Err(e) => {
@@ -317,12 +334,12 @@ pub(crate) fn delete_guarded(
         &std::thread::sleep,
     );
     match admission {
-        Admission::Proceed => delete(&state.db, dropbox, item_id, base_version),
+        Admission::Proceed => delete(&state.db, dropbox, item_id, base_version, seen),
         Admission::ProceedConfirmed => {
             // Marked before the call, so a duplicate request arriving meanwhile takes the answer too,
             // and cleared once Dropbox answered for good.
             DELETE_GUARD.unfinished(item_id);
-            let outcome = delete(&state.db, dropbox, item_id, base_version);
+            let outcome = delete(&state.db, dropbox, item_id, base_version, seen);
             if !matches!(outcome, WriteOutcome::Retry | WriteOutcome::Failed(_)) {
                 DELETE_GUARD.finished(item_id);
             }
@@ -334,12 +351,16 @@ pub(crate) fn delete_guarded(
 }
 
 /// Deletes the item. `base_version` is the content the system had: a file edited on Dropbox since is
-/// not deleted, and the system restores it with the new content.
+/// not deleted, and the system restores it with the new content. A folder has no such version, so
+/// `seen` stands in for it: a folder that changed after the anchor the system confirmed is not deleted
+/// either. A request without `seen` (an extension that has not confirmed an anchor yet) deletes as
+/// before.
 pub(crate) fn delete(
     db: &Db,
     dropbox: &dyn DropboxWrites,
     item_id: i64,
     base_version: &str,
+    seen: Option<Seen>,
 ) -> WriteOutcome {
     let Some(target) = read_target(db, item_id) else {
         return delete_without_row(db, item_id);
@@ -358,13 +379,22 @@ pub(crate) fn delete(
                 return WriteOutcome::Retry;
             }
         }
+        if let Some(refused) = refuse_unseen_folder(db, item_id, seen) {
+            return refused;
+        }
     }
     let rev = (!target.is_folder).then_some(target.rev.as_str());
     match dropbox.delete(&target.path, rev) {
         Ok(()) => {}
         Err(e) if is_not_found(&e) => {}
         // A file whose rev moved on since: Dropbox keeps it, and so does the system.
-        Err(AppError::Dropbox { status: 409, .. }) => return WriteOutcome::DeletionRejected,
+        Err(AppError::Dropbox {
+            status: 409,
+            message,
+        }) => {
+            crate::error::log_delete_refusal("File Provider", &message);
+            return WriteOutcome::DeletionRejected;
+        }
         Err(e) => return failed("delete", &e),
     }
     let gone = DropboxEntry {
@@ -377,7 +407,7 @@ pub(crate) fn delete(
         size: None,
         id: None,
     };
-    if let Err(e) = db.project_delta(std::slice::from_ref(&gone)) {
+    if let Err(e) = db.project_delta_own(std::slice::from_ref(&gone)) {
         tracing::warn!(error = %e, "File Provider write: cannot record the delete");
     }
     WriteOutcome::Deleted
@@ -766,6 +796,41 @@ impl DeleteDecisions for AppDecisions<'_> {
     }
 }
 
+/// A folder delete refused because the folder changed after the anchor the system confirmed, or `Retry`
+/// when that cannot be read; `None` to go on (no anchor, not a folder, or nothing newer). On a refusal,
+/// Finder gets the folder back and the signal makes the system catch up, so the extension confirms a newer
+/// anchor and a later delete goes through (DBSYNC-122).
+fn refuse_unseen_folder(db: &Db, item_id: i64, seen: Option<Seen>) -> Option<WriteOutcome> {
+    match folder_changed_unseen(db, item_id, seen?) {
+        Ok(false) => None,
+        Ok(true) => {
+            tracing::info!(
+                item_id,
+                "File Provider write: folder changed since Finder caught up, delete refused"
+            );
+            crate::file_provider::signal_working_set();
+            Some(WriteOutcome::DeletionRejected)
+        }
+        Err(e) => {
+            tracing::warn!(item_id, error = %e, "File Provider write: cannot read the folder");
+            Some(WriteOutcome::Retry)
+        }
+    }
+}
+
+/// Whether the folder changed after what the system confirmed; `false` for an item that is not a folder,
+/// which carries its own content version. An anchor of another generation belongs to a projection
+/// database since recreated (a snapshot or a clear keeps the generation), and one past the database's head
+/// to a database put back from a copy (the extension keeps its anchor across relaunches): nothing either
+/// says can be trusted, so changed.
+fn folder_changed_unseen(db: &Db, item_id: i64, seen: Seen) -> AppResult<bool> {
+    let Some(changed) = db.projection_folder_changed_since(item_id, seen.seq)? else {
+        return Ok(false);
+    };
+    let state = db.projection_state()?;
+    Ok(changed || state.generation != seen.generation || seen.seq > state.seq)
+}
+
 fn is_not_found(error: &AppError) -> bool {
     matches!(error, AppError::Dropbox { status: 409, message }
         if crate::file_provider_exchange::error_summary(message)
@@ -850,11 +915,22 @@ fn already_there(
 }
 
 fn record(db: &Db, entry: &DropboxEntry) -> WriteOutcome {
+    record_as(db, entry, true)
+}
+
+/// [`record`]; `own` when the system is handed the item in the answer, so what the write stamps is not a
+/// change Finder has yet to see (DBSYNC-122).
+fn record_as(db: &Db, entry: &DropboxEntry, own: bool) -> WriteOutcome {
     let Some(dropbox_id) = entry.id.clone() else {
         tracing::warn!("File Provider write: Dropbox answered without an id");
         return WriteOutcome::Failed(WriteFailure::Retry);
     };
-    if let Err(e) = db.project_delta(std::slice::from_ref(entry)) {
+    let recorded = if own {
+        db.project_delta_own(std::slice::from_ref(entry))
+    } else {
+        db.project_delta(std::slice::from_ref(entry))
+    };
+    if let Err(e) = recorded {
         tracing::warn!(error = %e, "File Provider write: cannot record the item");
         return WriteOutcome::Failed(WriteFailure::Retry);
     }
@@ -1379,7 +1455,10 @@ mod tests {
         let (item_id, base) = with_file(&db);
         let fake = Fake::answering(Ok(entry("file", "/unused", "id:unused")));
 
-        assert_eq!(delete(&db, &fake, item_id, &base), WriteOutcome::Deleted);
+        assert_eq!(
+            delete(&db, &fake, item_id, &base, None),
+            WriteOutcome::Deleted
+        );
 
         assert_eq!(
             *fake.paths.borrow(),
@@ -1398,7 +1477,7 @@ mod tests {
         let fake = Fake::answering(Ok(entry("file", "/unused", "id:unused")));
 
         assert_eq!(
-            delete(&db, &fake, item_id, "c1:stale"),
+            delete(&db, &fake, item_id, "c1:stale", None),
             WriteOutcome::DeletionRejected
         );
 
@@ -1416,7 +1495,7 @@ mod tests {
         }));
 
         assert_eq!(
-            delete(&db, &fake, item_id, &base),
+            delete(&db, &fake, item_id, &base, None),
             WriteOutcome::DeletionRejected
         );
     }
@@ -1431,10 +1510,16 @@ mod tests {
                 r#"files/delete_v2: {"error_summary": "path_lookup/not_found/..", "error": {}}"#
                     .into(),
         }));
-        assert_eq!(delete(&db, &gone, item_id, &base), WriteOutcome::Deleted);
+        assert_eq!(
+            delete(&db, &gone, item_id, &base, None),
+            WriteOutcome::Deleted
+        );
 
         let unknown = Fake::answering_all(vec![]);
-        assert_eq!(delete(&db, &unknown, 9_999, "x"), WriteOutcome::Deleted);
+        assert_eq!(
+            delete(&db, &unknown, 9_999, "x", None),
+            WriteOutcome::Deleted
+        );
         assert!(unknown.paths.borrow().is_empty());
     }
 
@@ -1449,7 +1534,10 @@ mod tests {
         db.project_clear().unwrap();
         let fake = Fake::answering_all(vec![]);
 
-        assert_eq!(delete(&db, &fake, item_id, &base), WriteOutcome::Retry);
+        assert_eq!(
+            delete(&db, &fake, item_id, &base, None),
+            WriteOutcome::Retry
+        );
     }
 
     /// A tombstone is gone on Dropbox: done, with nothing sent. (Inside a removal hold it is asked
@@ -1467,7 +1555,10 @@ mod tests {
         .unwrap();
         let fake = Fake::answering_all(vec![]);
 
-        assert_eq!(delete(&db, &fake, item_id, &base), WriteOutcome::Deleted);
+        assert_eq!(
+            delete(&db, &fake, item_id, &base, None),
+            WriteOutcome::Deleted
+        );
         assert!(fake.paths.borrow().is_empty());
     }
 
@@ -1668,10 +1759,487 @@ mod tests {
         let fake = Fake::answering_all(vec![]);
 
         assert_eq!(
-            delete(&db, &fake, docs(&db), ""),
+            delete(&db, &fake, docs(&db), "", None),
             WriteOutcome::DeletionRejected
         );
         assert!(fake.paths.borrow().is_empty());
+    }
+
+    fn seen_now(db: &Db) -> Seen {
+        let state = db.projection_state().unwrap();
+        Seen {
+            generation: state.generation,
+            seq: state.seq,
+        }
+    }
+
+    /// DBSYNC-122: a folder holding something Dropbox changed after the anchor the system confirmed is not
+    /// deleted, whether the change is a new file or an edit. The system is signalled, so it catches up and
+    /// the user's next delete goes through.
+    ///
+    /// Proof this test can fail: dropping the `seen` check deletes the folder; comparing only the folder's
+    /// own row misses the child; dropping the signal leaves the count unchanged.
+    #[test]
+    fn a_folder_that_changed_after_what_finder_shows_is_not_deleted() {
+        let added = entry("file", "/Docs/new.txt", "id:N");
+        let edited = file_with("/Docs/a.txt", "id:A", "r2", "h2");
+        for (label, change) in [("a file added", added), ("a file edited", edited)] {
+            let (_dir, db) = db();
+            db.project_delta(&[file_with("/Docs/a.txt", "id:A", "r1", "h1")])
+                .unwrap();
+            let seen = seen_now(&db);
+            db.project_delta(&[change]).unwrap();
+            let fake = Fake::answering_all(vec![]);
+            let signals = crate::file_provider::signals_requested_on_this_thread();
+
+            assert_eq!(
+                delete(&db, &fake, docs(&db), "", Some(seen)),
+                WriteOutcome::DeletionRejected,
+                "{label}"
+            );
+            assert!(fake.paths.borrow().is_empty(), "{label}: nothing sent");
+            assert_eq!(
+                crate::file_provider::signals_requested_on_this_thread(),
+                signals + 1,
+                "{label}: the system is asked to catch up"
+            );
+        }
+    }
+
+    /// DBSYNC-122: the folder's own row counts too. Renamed on Dropbox after the anchor, it is not what
+    /// Finder shows, even with nothing under it.
+    ///
+    /// Proof this test can fail: looking only under the folder.
+    #[test]
+    fn a_folder_renamed_after_what_finder_shows_is_not_deleted() {
+        let (_dir, db) = db();
+        let folder = docs(&db);
+        let seen = seen_now(&db);
+        db.project_delta(&[entry("folder", "/Papers", "id:D")])
+            .unwrap();
+        let fake = Fake::answering_all(vec![]);
+
+        assert_eq!(
+            delete(&db, &fake, folder, "", Some(seen)),
+            WriteOutcome::DeletionRejected
+        );
+        assert!(fake.paths.borrow().is_empty());
+    }
+
+    /// DBSYNC-122: nothing changed after the anchor, or no anchor yet (an extension that has not confirmed
+    /// one, or an older one): the folder is deleted as before.
+    ///
+    /// Proof this test can fail: refusing whenever `seen` is present, or whenever it is absent.
+    #[test]
+    fn a_folder_unchanged_since_what_finder_shows_is_deleted() {
+        for seen in [true, false] {
+            let (_dir, db) = db();
+            db.project_delta(&[file_with("/Docs/a.txt", "id:A", "r1", "h1")])
+                .unwrap();
+            let anchor = seen.then(|| seen_now(&db));
+            let fake = Fake::answering_all(vec![Ok(entry("folder", "/Docs", "id:D"))]);
+
+            assert_eq!(
+                delete(&db, &fake, docs(&db), "", anchor),
+                WriteOutcome::Deleted,
+                "seen: {seen}"
+            );
+            assert_eq!(*fake.paths.borrow(), vec!["delete /Docs -".to_string()]);
+        }
+    }
+
+    /// DBSYNC-122: a folder already deleted on Dropbox, not yet in Finder, is answered as before, not
+    /// refused by the anchor check `delete_guarded` runs first.
+    ///
+    /// Proof this test can fail: dropping `state = 0` from the folder lookup.
+    #[test]
+    fn a_folder_already_deleted_on_dropbox_is_not_refused_by_the_anchor() {
+        let (_dir, db) = db();
+        let seen = seen_now(&db);
+        let folder = docs(&db);
+        db.project_delta(&[entry("deleted", "/Docs", "")]).unwrap();
+
+        assert_eq!(refuse_unseen_folder(&db, folder, Some(seen)), None);
+    }
+
+    /// DBSYNC-122: a change next to the folder, under a name that shares its prefix, is not a change in
+    /// it.
+    ///
+    /// Proof this test can fail: dropping the upper bound of the path range.
+    #[test]
+    fn a_change_beside_the_folder_does_not_refuse_its_delete() {
+        let (_dir, db) = db();
+        let seen = seen_now(&db);
+        db.project_delta(&[
+            entry("folder", "/Docs2", "id:D2"),
+            entry("file", "/Docs2/x.txt", "id:X"),
+            entry("file", "/Zeta.txt", "id:Z"),
+        ])
+        .unwrap();
+        let fake = Fake::answering_all(vec![Ok(entry("folder", "/Docs", "id:D"))]);
+
+        assert_eq!(
+            delete(&db, &fake, docs(&db), "", Some(seen)),
+            WriteOutcome::Deleted
+        );
+    }
+
+    /// DBSYNC-122: a file carries its own content version, so the anchor it now also carries is not read
+    /// for it, of another generation or not.
+    ///
+    /// `delete_guarded` asks `refuse_unseen_folder` before it knows what the item is, hence that check too.
+    ///
+    /// Proof this test can fail: reading the generation before knowing the item is a folder.
+    #[test]
+    fn a_file_delete_ignores_the_anchor() {
+        let (_dir, db) = db();
+        let (item_id, base) = with_file(&db);
+        let now = seen_now(&db);
+        let stale = Seen {
+            generation: now.generation + 1,
+            seq: 0,
+        };
+        assert_eq!(refuse_unseen_folder(&db, item_id, Some(stale)), None);
+        let fake = Fake::answering_all(vec![Ok(entry("file", "/Docs/a.txt", "id:A"))]);
+
+        assert_eq!(
+            delete(&db, &fake, item_id, &base, Some(stale)),
+            WriteOutcome::Deleted
+        );
+    }
+
+    /// DBSYNC-122: an anchor from another generation belongs to a projection database since recreated, so
+    /// it proves nothing about what Finder shows.
+    ///
+    /// Proof this test can fail: comparing the sequence only.
+    #[test]
+    fn a_folder_delete_with_an_anchor_of_another_generation_is_refused() {
+        let (_dir, db) = db();
+        let now = seen_now(&db);
+        let stale = Seen {
+            generation: now.generation + 1,
+            seq: now.seq,
+        };
+        let fake = Fake::answering_all(vec![]);
+
+        assert_eq!(
+            delete(&db, &fake, docs(&db), "", Some(stale)),
+            WriteOutcome::DeletionRejected
+        );
+        assert!(fake.paths.borrow().is_empty());
+    }
+
+    /// CTO review of #245: what Finder itself did to a folder is not a change Finder never showed. Each
+    /// write goes through the production path, with the anchor confirmed before it, and nothing signals
+    /// it, so the anchor stays there: before the fix the folder delete after it was refused, again and
+    /// again.
+    ///
+    /// Proof this test can fail: dropping the own-stamp check, or recording one of these writes with
+    /// `project_delta`, refuses that case.
+    #[test]
+    fn a_folder_finder_itself_changed_is_deleted() {
+        let staged = std::path::Path::new("/nonexistent");
+        type Step = fn(&Db, i64, &std::path::Path);
+        let cases: [(&str, Step); 5] = [
+            ("New Folder in it", |db, folder, staged| {
+                let fake = Fake::answering(Ok(entry("folder", "/Docs/New", "id:N")));
+                assert!(matches!(
+                    create(db, &fake, folder, "New", true, staged),
+                    WriteOutcome::Written { .. }
+                ));
+            }),
+            ("a file dropped in it", |db, folder, staged| {
+                let fake = Fake::answering(Ok(entry("file", "/Docs/x.txt", "id:X")));
+                assert!(matches!(
+                    create(db, &fake, folder, "x.txt", false, staged),
+                    WriteOutcome::Written { .. }
+                ));
+            }),
+            ("renamed", |db, folder, _| {
+                let fake = Fake::answering(Ok(entry("folder", "/Papers", "id:D")));
+                let change = Change {
+                    place: Some((0, "Papers")),
+                    ..Change::default()
+                };
+                assert!(matches!(
+                    modify(db, &fake, folder, &change),
+                    WriteOutcome::Written { .. }
+                ));
+            }),
+            ("a child deleted", |db, _, _| {
+                let child = db.projection_item_id("/docs/a.txt").unwrap();
+                let version = db
+                    .projection_write_target(child)
+                    .unwrap()
+                    .unwrap()
+                    .content_version;
+                let base = String::from_utf8(version).unwrap();
+                let fake = Fake::answering(Ok(entry("file", "/unused", "id:unused")));
+                assert_eq!(delete(db, &fake, child, &base, None), WriteOutcome::Deleted);
+            }),
+            ("made available offline", |db, folder, _| {
+                assert!(db.set_projection_pinned(folder, true).unwrap());
+            }),
+        ];
+        for (label, step) in cases {
+            let (_dir, db) = db();
+            db.project_delta(&[file_with("/Docs/a.txt", "id:A", "r1", &"1".repeat(64))])
+                .unwrap();
+            let folder = docs(&db);
+            let seen = seen_now(&db);
+            step(&db, folder, staged);
+            assert!(seen_now(&db).seq > seen.seq, "{label}: the write stamped");
+            let path = db.projection_write_target(folder).unwrap().unwrap().path;
+            let fake = Fake::answering_all(vec![Ok(entry("folder", &path, "id:D"))]);
+
+            assert_eq!(
+                delete(&db, &fake, folder, "", Some(seen)),
+                WriteOutcome::Deleted,
+                "{label}"
+            );
+            assert_eq!(
+                *fake.paths.borrow(),
+                vec![format!("delete {path} -")],
+                "{label}"
+            );
+        }
+    }
+
+    /// Re-review of #245: a change from Dropbox the anchor already covers is one Finder showed. Here it is
+    /// the folder's own row, renamed on Dropbox and stamped at exactly the confirmed sequence.
+    ///
+    /// Proof this test can fail: comparing the folder's own stamp with `>=` refuses it.
+    #[test]
+    fn a_folder_changed_on_dropbox_at_the_anchor_is_deleted() {
+        let (_dir, db) = db();
+        let folder = docs(&db);
+        db.project_delta(&[entry("folder", "/Papers", "id:D")])
+            .unwrap();
+        assert_eq!(
+            db.projection_item_id("/papers"),
+            Some(folder),
+            "the rename landed"
+        );
+        let seen = seen_now(&db);
+        let fake = Fake::answering_all(vec![Ok(entry("folder", "/Papers", "id:D"))]);
+
+        assert_eq!(
+            delete(&db, &fake, folder, "", Some(seen)),
+            WriteOutcome::Deleted
+        );
+        assert_eq!(*fake.paths.borrow(), vec!["delete /Papers -".to_string()]);
+    }
+
+    /// CTO review of #245: a write Finder made does not hide a change Dropbox made after it, to the same
+    /// item or another one in the folder.
+    ///
+    /// Proof this test can fail: treating every row stamped since an own write as seen.
+    #[test]
+    fn a_change_from_dropbox_after_finders_own_write_still_refuses() {
+        for edit_own in [true, false] {
+            let (_dir, db) = db();
+            db.project_delta(&[file_with("/Docs/a.txt", "id:A", "r1", &"1".repeat(64))])
+                .unwrap();
+            let folder = docs(&db);
+            let seen = seen_now(&db);
+            let fake = Fake::answering(Ok(entry("file", "/Docs/x.txt", "id:X")));
+            create(
+                &db,
+                &fake,
+                folder,
+                "x.txt",
+                false,
+                std::path::Path::new("/nonexistent"),
+            );
+            let remote = if edit_own {
+                file_with("/Docs/x.txt", "id:X", "r9", &"9".repeat(64))
+            } else {
+                file_with("/Docs/a.txt", "id:A", "r2", &"2".repeat(64))
+            };
+            db.project_delta(&[remote]).unwrap();
+            let fake = Fake::answering_all(vec![]);
+
+            assert_eq!(
+                delete(&db, &fake, folder, "", Some(seen)),
+                WriteOutcome::DeletionRejected,
+                "edit of the item Finder made: {edit_own}"
+            );
+        }
+    }
+
+    /// Second review of the #245 fixes: a write Finder made that restamps rows it never handed the system
+    /// does not hide a change from Dropbox those rows held. Each case adds a file on Dropbox after the
+    /// anchor, then makes the write, then deletes the folder.
+    ///
+    /// Proof this test can fail: treating every row an own write stamped as seen (the first fix), or
+    /// recording the conflicted copy as the extension's own.
+    #[test]
+    fn finders_own_write_does_not_hide_what_dropbox_changed_under_it() {
+        type Step = fn(&Db, i64);
+        let cases: [(&str, Step); 3] = [
+            ("made available offline", |db, folder| {
+                assert!(db.set_projection_pinned(folder, true).unwrap());
+            }),
+            ("moved into a pinned folder", |db, folder| {
+                let pinned = db.projection_item_id("/pinned").unwrap();
+                assert!(db.set_projection_pinned(pinned, true).unwrap());
+                let fake = Fake::answering(Ok(entry("folder", "/Pinned/Docs", "id:D")));
+                let change = Change {
+                    place: Some((pinned, "Docs")),
+                    ..Change::default()
+                };
+                assert!(matches!(
+                    modify(db, &fake, folder, &change),
+                    WriteOutcome::Written { .. }
+                ));
+            }),
+            ("an edit kept as a conflicted copy", |db, _| {
+                let file = db.projection_item_id("/docs/a.txt").unwrap();
+                let fake = Fake::answering(Ok(file_with(
+                    "/Docs/a (conflicted copy 1).txt",
+                    "id:C",
+                    "r9",
+                    &"9".repeat(64),
+                )));
+                let change = Change {
+                    content: Some((Path::new(BYTES), "c1:stale")),
+                    ..Change::default()
+                };
+                assert_eq!(
+                    modify(db, &fake, file, &change),
+                    WriteOutcome::Conflict { item_id: file }
+                );
+            }),
+        ];
+        for (label, step) in cases {
+            for remote_first in [true, false] {
+                let (_dir, db) = db();
+                db.project_delta(&[
+                    file_with("/Docs/a.txt", "id:A", "r1", &"1".repeat(64)),
+                    entry("folder", "/Pinned", "id:P"),
+                ])
+                .unwrap();
+                let folder = docs(&db);
+                let seen = seen_now(&db);
+                if remote_first {
+                    db.project_delta(&[entry("file", "/Docs/remote.txt", "id:R")])
+                        .unwrap();
+                }
+                step(&db, folder);
+                let fake = Fake::answering_all(vec![Ok(entry("folder", "/x", "id:D"))]);
+                // Without the change from Dropbox only the copy, which Finder was never handed, refuses.
+                let refused = remote_first || label.contains("copy");
+
+                assert_eq!(
+                    delete(&db, &fake, folder, "", Some(seen)) == WriteOutcome::DeletionRejected,
+                    refused,
+                    "{label}, remote change first: {remote_first}"
+                );
+            }
+        }
+    }
+
+    /// DBSYNC-122: a reseed is a writer like a delta. What it brings after the anchor is a change from
+    /// Dropbox, and it refuses the folder delete.
+    ///
+    /// Proof this test can fail: letting a writer other than the extension's own keep `remote_seq`.
+    #[test]
+    fn a_change_a_reseed_brought_after_the_anchor_refuses() {
+        let (_dir, db) = db();
+        let seen = seen_now(&db);
+        let listing = [
+            entry("folder", "/Docs", "id:D"),
+            entry("file", "/Docs/new.txt", "id:N"),
+        ];
+        let projected: Vec<ProjectedEntry> = listing
+            .iter()
+            .filter_map(ProjectedEntry::from_entry)
+            .collect();
+        db.project_snapshot(&projected).unwrap();
+        let fake = Fake::answering_all(vec![]);
+
+        assert_eq!(
+            delete(&db, &fake, docs(&db), "", Some(seen)),
+            WriteOutcome::DeletionRejected
+        );
+    }
+
+    /// Third review: the copy into `remote_seq` takes exactly the values its own commit stamped. A Dropbox
+    /// delta elsewhere, right after Finder's own write, does not mark that write as a change from Dropbox.
+    ///
+    /// Proof this test can fail: `changed_seq >= start` in the copy.
+    #[test]
+    fn a_delta_elsewhere_after_finders_own_write_does_not_refuse() {
+        let (_dir, db) = db();
+        let folder = docs(&db);
+        let seen = seen_now(&db);
+        let fake = Fake::answering(Ok(entry("folder", "/Docs/New", "id:N")));
+        create(
+            &db,
+            &fake,
+            folder,
+            "New",
+            true,
+            std::path::Path::new("/nonexistent"),
+        );
+        db.project_delta(&[entry("file", "/Elsewhere.txt", "id:E")])
+            .unwrap();
+        let fake = Fake::answering_all(vec![Ok(entry("folder", "/Docs", "id:D"))]);
+
+        assert_eq!(
+            delete(&db, &fake, folder, "", Some(seen)),
+            WriteOutcome::Deleted
+        );
+    }
+
+    /// Third review: a relaunch repairs only what a build without `remote_seq` stamped. Finder's own write,
+    /// made by this build, stays its own after the host starts again.
+    ///
+    /// Proof this test can fail: a writer that does not move `remote_through`, so the repair at the next
+    /// start takes the write for a change from Dropbox.
+    #[test]
+    fn finders_own_write_stays_its_own_after_a_relaunch() {
+        let (dir, db) = db();
+        let folder = docs(&db);
+        let seen = seen_now(&db);
+        let fake = Fake::answering(Ok(entry("folder", "/Docs/New", "id:N")));
+        create(
+            &db,
+            &fake,
+            folder,
+            "New",
+            true,
+            std::path::Path::new("/nonexistent"),
+        );
+        drop(db);
+        let db = Db::new_at(&dir.path().join("app.db")).unwrap();
+        db.set_projection_enabled(true);
+        let fake = Fake::answering_all(vec![Ok(entry("folder", "/Docs", "id:D"))]);
+
+        assert_eq!(
+            delete(&db, &fake, folder, "", Some(seen)),
+            WriteOutcome::Deleted
+        );
+    }
+
+    /// Third review: an anchor past the database's head comes from a database since put back from a copy,
+    /// so it proves nothing.
+    ///
+    /// Proof this test can fail: comparing the generation only.
+    #[test]
+    fn a_folder_delete_with_an_anchor_past_the_head_is_refused() {
+        let (_dir, db) = db();
+        let now = seen_now(&db);
+        let ahead = Seen {
+            generation: now.generation,
+            seq: now.seq + 1,
+        };
+        let fake = Fake::answering_all(vec![]);
+
+        assert_eq!(
+            delete(&db, &fake, docs(&db), "", Some(ahead)),
+            WriteOutcome::DeletionRejected
+        );
     }
 
     /// Found in review: a file created where selective sync hides files landed on Dropbox, and its
@@ -1720,7 +2288,10 @@ mod tests {
             Some("/papers/a.txt")
         );
 
-        assert_eq!(delete(&db, &fake, file_id, &base), WriteOutcome::Deleted);
+        assert_eq!(
+            delete(&db, &fake, file_id, &base, None),
+            WriteOutcome::Deleted
+        );
         assert_eq!(
             db.projection_row_state(file_id).unwrap(),
             Some(crate::storage::db::projection::STATE_DELETED)

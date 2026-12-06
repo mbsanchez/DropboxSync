@@ -2209,6 +2209,12 @@ pub(crate) fn upload_would_clobber_unknown_content(
     }
 }
 
+/// Whether a failed `files/delete_v2` is a refusal for the log (DBSYNC-122): a 409 this path does not
+/// settle as gone. `not_found` and `malformed_path` are settled as gone, so they are not.
+fn is_delete_refusal(status: u16, outcome: &DeleteOutcome) -> bool {
+    status == 409 && *outcome != DeleteOutcome::AlreadyGone
+}
+
 /// Classifies a `files/delete_v2` response.
 ///
 /// **`AlreadyGone` and `RevConflict` are separate outcomes, and conflating them stranded a
@@ -2327,7 +2333,11 @@ pub(crate) fn delete_remote_file_internal(
         let body = resp
             .text()
             .unwrap_or_else(|_| "<unreadable body>".to_string());
-        if apply_delete_outcome(state, relative, classify_delete_response(false, &body))? {
+        let outcome = classify_delete_response(false, &body);
+        if is_delete_refusal(status.as_u16(), &outcome) {
+            crate::error::log_delete_refusal("sync folder", &body);
+        }
+        if apply_delete_outcome(state, relative, outcome)? {
             return Ok(());
         }
         return Err(AppError::Dropbox {
@@ -3163,8 +3173,8 @@ mod tests {
     use super::{
         atomic_replace, choose_upload_strategy, classify_delete_response, classify_move_response,
         conflict_copy_with_content_exists, download_would_conflict, download_would_destroy_local,
-        emit_sync_conflict, emit_upload_progress, is_final_chunk, retry_transient,
-        upload_would_clobber_unknown_content, verify_and_delete_local_file_core,
+        emit_sync_conflict, emit_upload_progress, is_delete_refusal, is_final_chunk,
+        retry_transient, upload_would_clobber_unknown_content, verify_and_delete_local_file_core,
         DeferredDeleteOutcome, DeleteOutcome, MoveOutcome, UploadStrategy, UPLOAD_CHUNK_SIZE,
         UPLOAD_SESSION_THRESHOLD_BYTES,
     };
@@ -4304,6 +4314,46 @@ mod tests {
         tracing::subscriber::with_default(subscriber, f);
         let bytes = buf.lock().unwrap().clone();
         String::from_utf8(bytes).expect("tracing output must be valid utf-8")
+    }
+
+    /// DBSYNC-122: a delete 409 is logged by its `error_summary`, so the shapes Dropbox really sends show
+    /// up, and never by its path. Proof this test can fail: logging the body instead names the file;
+    /// dropping the summary field loses the shape.
+    #[test]
+    fn a_delete_refusal_is_logged_by_its_summary_and_never_by_its_path() {
+        let body = r#"delete for /Private/secret.txt: {"error": {".tag": "too_many_write_operations"}, "error_summary": "too_many_write_operations/"}"#;
+
+        let log = captured_tracing_output(|| crate::error::log_delete_refusal("sync folder", body));
+
+        assert!(log.contains("delete refused by Dropbox (409)"), "{log}");
+        assert!(
+            log.contains("summary=\"too_many_write_operations/\""),
+            "{log}"
+        );
+        assert!(log.contains("source=\"sync folder\""), "{log}");
+        assert!(
+            !log.contains("secret"),
+            "the path stays out of the log: {log}"
+        );
+    }
+
+    /// DBSYNC-122: what the sync folder settles as gone is not logged as a refusal; any other 409 is.
+    /// Bodies as `delete_remote_file_internal` classifies them.
+    ///
+    /// Proof this test can fail: logging every 409, or no 409.
+    #[test]
+    fn only_a_delete_the_sync_folder_does_not_settle_is_a_refusal() {
+        let refusal = |body: &str| is_delete_refusal(409, &classify_delete_response(false, body));
+        assert!(!refusal(r#"{"error_summary":"path_lookup/not_found/"}"#));
+        assert!(!refusal(
+            r#"{"error_summary":"path_lookup/malformed_path/"}"#
+        ));
+        assert!(refusal(r#"{"error_summary":"path_write/conflict/"}"#));
+        assert!(refusal(r#"{"error_summary":"too_many_write_operations/"}"#));
+        assert!(!is_delete_refusal(
+            500,
+            &classify_delete_response(false, r#"{"error_summary":"too_many_write_operations/"}"#)
+        ));
     }
 
     #[test]

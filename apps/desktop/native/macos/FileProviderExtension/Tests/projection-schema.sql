@@ -17,6 +17,9 @@
 --   fp_item.content_version, meta_version
 --                         Opaque bytes, at most 128 each, used as-is for NSFileProviderItemVersion.
 --   fp_item.changed_seq   Unique per observable change; pages the working-set changes.
+--   fp_item.remote_seq    The last changed_seq not taken by the extension's own write (DBSYNC-122);
+--                         host only, the extension never reads it.
+--   fp_state.remote_through The last seq taken by a host writer that keeps remote_seq; host only.
 --   fp_pin.item_id        Pinned by Make Available Offline: listed with the content policy that keeps
 --                         the item downloaded.
 --   fp_state              Anchor = "v1.<generation>.<seq>". Expired iff the generation differs,
@@ -43,7 +46,8 @@ CREATE TABLE IF NOT EXISTS fp_item (
     meta_version BLOB NOT NULL,
     downloaded INTEGER NOT NULL DEFAULT 0 CHECK (downloaded IN (0, 1)),
     state INTEGER NOT NULL CHECK (state IN (0, 1, 2, 3)),
-    changed_seq INTEGER NOT NULL
+    changed_seq INTEGER NOT NULL,
+    remote_seq INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_fp_item_parent ON fp_item(parent_item, state);
 CREATE INDEX IF NOT EXISTS idx_fp_item_seq ON fp_item(changed_seq);
@@ -58,5 +62,6 @@ CREATE TABLE IF NOT EXISTS fp_state (
     generation INTEGER NOT NULL,
     seq INTEGER NOT NULL,
     min_valid_seq INTEGER NOT NULL,
-    populated INTEGER NOT NULL CHECK (populated IN (0, 1))
+    populated INTEGER NOT NULL CHECK (populated IN (0, 1)),
+    remote_through INTEGER NOT NULL DEFAULT 0
 );
