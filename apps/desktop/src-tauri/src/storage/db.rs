@@ -51,6 +51,21 @@ pub struct RemoteFileIndexRow {
     pub dropbox_id: Option<String>,
 }
 
+/// The `app_config` key holding the cutover's notice about local changes that never reached Dropbox,
+/// until the user dismisses it (DBSYNC-121).
+pub(crate) const CUTOVER_NOTICE_KEY: &str = "cutover_unsent_notice";
+
+/// Set once the cutover notice has been notified, so the launch notification is not repeated every day;
+/// the flyout keeps showing the notice until it is dismissed (DBSYNC-121).
+pub(crate) const CUTOVER_NOTIFIED_KEY: &str = "cutover_unsent_notified";
+
+/// Local changes from the old sync folder that the cutover dropped, by path (DBSYNC-121).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UnsentChanges {
+    pub(crate) uploads: Vec<String>,
+    pub(crate) deletes_and_moves: Vec<String>,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncJobRow {
@@ -442,20 +457,6 @@ impl Db {
         Ok(())
     }
 
-    /// Forgets what the sync-folder pipeline knew, and nothing else: the File Provider projection, its
-    /// pins and the delta cursor stay (DBSYNC-98). For a Mac that leaves the folder for the domain, where
-    /// a reset would also drop every *Make Available Offline* the user had set.
-    pub fn forget_folder_state(&self) -> AppResult<()> {
-        let mut conn = self
-            .write
-            .lock()
-            .map_err(|_| AppError::Storage("db write lock poisoned".into()))?;
-        let tx = conn.transaction()?;
-        delete_folder_state(&tx)?;
-        tx.commit()?;
-        Ok(())
-    }
-
     /// Records that `relative_path` is a currently-materialized (real, on-disk)
     /// folder under the sync root, so a later scan can detect it being deleted
     /// locally even though folders themselves have no content to diff.
@@ -682,6 +683,92 @@ impl Db {
             return Ok(Some(value));
         }
         Ok(None)
+    }
+
+    /// Forgets the sync folder and everything the folder pipeline knew, and nothing else: the File Provider
+    /// projection, its pins and the delta cursor stay (DBSYNC-98), since a reset would also drop every
+    /// *Make Available Offline* the user had set. One transaction, and it reports
+    /// the local changes that go with it (DBSYNC-121): the paths whose newest upload, delete or move is
+    /// still queued, waiting to retry, running or failed. An older failed row that a later job for the same
+    /// path replaced, of any of the three types, is not a lost change; nor is a failed move whose target, or
+    /// something under it, a later job finished (the scan settled it as an upload and a delete). A move is
+    /// listed as `source -> target`, since Dropbox still has it at the source. `notice` turns that report into the text
+    /// kept under [`CUTOVER_NOTICE_KEY`], written in the same transaction, so a failure anywhere leaves
+    /// the folder, its jobs and no notice, and the next launch tries again. `None` when there was no folder.
+    pub(crate) fn forget_sync_folder_reporting(
+        &self,
+        notice: impl FnOnce(&str, &UnsentChanges) -> Option<String>,
+    ) -> AppResult<Option<(String, UnsentChanges)>> {
+        let mut conn = self
+            .write
+            .lock()
+            .map_err(|_| AppError::Storage("db write lock poisoned".into()))?;
+        let tx = conn.transaction()?;
+        let folder: Option<String> = tx
+            .query_row(
+                "SELECT value FROM app_config WHERE key = 'sync_folder'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(folder) = folder else {
+            return Ok(None);
+        };
+        let mut unsent = UnsentChanges::default();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT j.job_type, j.source_path, j.target_path FROM sync_jobs j
+                 JOIN (SELECT MAX(id) AS id FROM sync_jobs
+                       WHERE job_type IN ('upload','delete','move') AND target_path IS NOT NULL
+                       GROUP BY target_path) newest ON newest.id = j.id
+                 WHERE j.status IN ('queued','retry_wait','running','failed')
+                   AND NOT (j.job_type = 'move' AND EXISTS (
+                       SELECT 1 FROM sync_jobs later
+                       WHERE later.id > j.id AND later.status = 'done'
+                         AND (later.target_path = j.target_path
+                              OR substr(later.target_path, 1, length(j.target_path) + 1) = j.target_path || '/')))
+                 ORDER BY j.target_path",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (kind, source, target) = row?;
+                match (kind.as_str(), source) {
+                    ("upload", _) => unsent.uploads.push(target),
+                    ("move", Some(source)) => unsent
+                        .deletes_and_moves
+                        .push(format!("{source} -> {target}")),
+                    _ => unsent.deletes_and_moves.push(target),
+                }
+            }
+        }
+        delete_folder_state(&tx)?;
+        tx.execute("DELETE FROM app_config WHERE key = 'sync_folder'", [])?;
+        if let Some(text) = notice(&folder, &unsent) {
+            tx.execute(
+                "INSERT INTO app_config (key, value, updated_at) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                params![CUTOVER_NOTICE_KEY, text, Utc::now().to_rfc3339()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some((folder, unsent)))
+    }
+
+    /// Test hook: makes every later delete of the `app_config` row `key` fail.
+    #[cfg(test)]
+    pub(crate) fn make_app_config_deletes_fail_for(&self, key: &str) {
+        let conn = self.write.lock().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER sabotage_config BEFORE DELETE ON app_config WHEN OLD.key = '{key}'
+               BEGIN SELECT RAISE(ABORT, 'sabotaged'); END;"
+        ))
+        .unwrap();
     }
 
     /// Removes one `app_config` key; a key that is not there is not an error. Used by the File
@@ -3486,7 +3573,7 @@ pub(super) fn db_path() -> AppResult<PathBuf> {
     Ok(path)
 }
 
-/// The sync-folder pipeline's tables (`reset_sync_state`, `forget_folder_state`).
+/// The sync-folder pipeline's tables (`reset_sync_state`, `forget_sync_folder_reporting`).
 fn delete_folder_state(tx: &rusqlite::Transaction<'_>) -> AppResult<()> {
     tx.execute("DELETE FROM local_file_index", [])?;
     tx.execute("DELETE FROM remote_file_index", [])?;
