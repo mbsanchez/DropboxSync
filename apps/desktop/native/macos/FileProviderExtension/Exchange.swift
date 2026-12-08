@@ -316,6 +316,10 @@ final class ExchangeClient {
         _ isCancelled: @escaping () -> Bool,
         _ done: @escaping (ExchangeOutcome) -> Void
     ) {
+        // Read before the result, not after: the host removes `.alive` only once its result is visible,
+        // so a mark found missing here means a result the read below will see. The other order lets the
+        // host publish and clear the mark between the two, and a write that landed is answered as retry.
+        let until = extended(giveUpAt, id: id)
         if let data = try? Data(contentsOf: paths.result(id)) {
             try? FileManager.default.removeItem(at: paths.result(id))
             try? FileManager.default.removeItem(at: paths.alive(id))
@@ -336,7 +340,7 @@ final class ExchangeClient {
         } else if !hostIsRunning(lockPath: paths.lock) {
             early = .hostDown
         } else {
-            early = Date() >= extended(giveUpAt, id: id) ? .retry : nil
+            early = Date() >= until ? .retry : nil
         }
         if let early = early {
             try? FileManager.default.removeItem(at: paths.alive(id))
