@@ -211,6 +211,40 @@ extension ProjectionTests {
     let slowAlive = slowId.value.map { FileManager.default.fileExists(atPath: paths.alive($0).path) } ?? true
     expect(!slowAlive, "the answer clears the alive mark")
 
+    // The host publishes and clears the mark between the extension's two reads, past the deadline: the
+    // write landed, so it gets its answer. Read in the other order, the mark is gone, the deadline has
+    // passed, and the write is answered retry.
+    let raceStart = Date()
+    let racePublished = LockIsolated()
+    let betweenClient = ExchangeClient(
+        paths: paths, notification: "test.exchange", pollInterval: .milliseconds(5), deadline: 0.1,
+        betweenReads: { id in
+            guard racePublished.value == nil else { return }
+            if Date() < raceStart.addingTimeInterval(0.2) {
+                FileManager.default.createFile(atPath: paths.alive(id).path, contents: nil)
+                try? FileManager.default.setAttributes(
+                    [.modificationDate: Date()], ofItemAtPath: paths.alive(id).path)
+                return
+            }
+            racePublished.set(id)
+            let temp = paths.root.appendingPathComponent("results/.\(id).tmp")
+            try? Data(#"{"version":1,"outcome":"written","item_id":12}"#.utf8).write(to: temp)
+            try? FileManager.default.moveItem(at: temp, to: paths.result(id))
+            try? FileManager.default.removeItem(at: paths.alive(id))
+        })
+    let raceId = LockIsolated()
+    answerNextRequest(with: "", publishes: false) { raceId.set($0) }
+    let raced = finish { betweenClient.fetch(itemId: 12, isCancelled: { false }, done: $0) }
+    expect(racePublished.value != nil, "the race ran past the deadline")
+    expect(raced == .written(itemId: 12), "a result published between the reads is the answer")
+    let racedMarked = raceId.value.map { FileManager.default.fileExists(atPath: paths.cancelled($0).path) } ?? true
+    expect(!racedMarked, "a write that landed between the reads is not given up on")
+    if let id = raceId.value {
+        for leftover in [paths.result(id), paths.cancelled(id), paths.alive(id)] {
+            try? FileManager.default.removeItem(at: leftover)
+        }
+    }
+
     // A request not yet taken leaves no marker.
     let before = requests()
     _ = finish { client(deadline: 0.05).fetch(itemId: 9, isCancelled: { false }, done: $0) }

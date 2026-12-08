@@ -1558,8 +1558,9 @@ mod tests {
     /// touching is not given up on, however long one step takes; the touches stop with the keep-alive,
     /// and the answer clears the mark.
     ///
-    /// Proof this test can fail: a keep-alive that touches once fails "touched twice", and an answer that
-    /// leaves the mark fails the last assertion. A drop that does not wait for the thread still passes: the
+    /// Proof this test can fail: a keep-alive that touches once fails "touched twice" or, when `first`
+    /// caught the mark between its creation and its first mtime, "touched again"; an answer that leaves
+    /// the mark fails the last assertion. A drop that does not wait for the thread still passes: the
     /// thread ends within moments anyway, and the race the join closes (a touch just after the answer
     /// cleared the mark) is too narrow to hit here.
     #[test]
