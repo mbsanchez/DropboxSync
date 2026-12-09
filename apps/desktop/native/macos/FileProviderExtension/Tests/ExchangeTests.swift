@@ -164,11 +164,11 @@ extension ProjectionTests {
 
     // Cancelled with the bytes already there: they are not left in staging.
     cancelled = false
-    answerNextRequest(with: #"{"version":1,"outcome":"ok","content_version":"c1:abc"}"#, staged: true) { _ in
+    answerNextRequest(with: #"{"version":1,"outcome":"ok","content_version":"c1:abc"}"#, staged: true, beforeResult: { _ in
         cancel.lock()
         cancelled = true
         cancel.unlock()
-    }
+    })
     let racing = finish {
         client().fetch(
             itemId: 6,
@@ -186,7 +186,7 @@ extension ProjectionTests {
 
     // A request the host took and then is given up on: the host finds a marker.
     let takenId = LockIsolated()
-    answerNextRequest(with: "", staged: false, publishes: false) { takenId.set($0) }
+    answerNextRequest(with: "", staged: false, publishes: false, beforeResult: { takenId.set($0) })
     let late = finish { client(deadline: 0.1).fetch(itemId: 8, isCancelled: { false }, done: $0) }
     expect(late == .retry, "a deadline after the host took the request answers retry")
     let marked = takenId.value.map { FileManager.default.fileExists(atPath: paths.cancelled($0).path) } ?? false
@@ -195,7 +195,7 @@ extension ProjectionTests {
 
     // A write the host keeps touching outlives the deadline: a long upload is not given up on.
     let slowId = LockIsolated()
-    answerNextRequest(with: #"{"version":1,"outcome":"written","item_id":11}"#) { id in
+    answerNextRequest(with: #"{"version":1,"outcome":"written","item_id":11}"#, beforeResult: { id in
         slowId.set(id)
         for _ in 0..<12 {
             FileManager.default.createFile(atPath: paths.alive(id).path, contents: nil)
@@ -203,7 +203,7 @@ extension ProjectionTests {
                 [.modificationDate: Date()], ofItemAtPath: paths.alive(id).path)
             usleep(100_000)
         }
-    }
+    })
     let slow = finish { client(deadline: 0.5).fetch(itemId: 11, isCancelled: { false }, done: $0) }
     expect(slow == .written(itemId: 11), "a write still moving at the deadline gets its answer")
     let slowMarked = slowId.value.map { FileManager.default.fileExists(atPath: paths.cancelled($0).path) } ?? true
@@ -214,13 +214,17 @@ extension ProjectionTests {
     // The host publishes and clears the mark between the extension's two reads, past the deadline: the
     // write landed, so it gets its answer. Read in the other order, the mark is gone, the deadline has
     // passed, and the write is answered retry.
-    let raceStart = Date()
+    // `giveUpAt` is set just before the first poll, so a deadline after the first poll is past it. Polls
+    // run one after another, so `firstPoll` needs no lock.
+    var firstPoll: Date?
     let racePublished = LockIsolated()
     let betweenClient = ExchangeClient(
         paths: paths, notification: "test.exchange", pollInterval: .milliseconds(5), deadline: 0.1,
         betweenReads: { id in
             guard racePublished.value == nil else { return }
-            if Date() < raceStart.addingTimeInterval(0.2) {
+            let first = firstPoll ?? Date()
+            firstPoll = first
+            if Date() < first.addingTimeInterval(0.15) {
                 FileManager.default.createFile(atPath: paths.alive(id).path, contents: nil)
                 try? FileManager.default.setAttributes(
                     [.modificationDate: Date()], ofItemAtPath: paths.alive(id).path)
@@ -233,9 +237,9 @@ extension ProjectionTests {
             try? FileManager.default.removeItem(at: paths.alive(id))
         })
     let raceId = LockIsolated()
-    answerNextRequest(with: "", publishes: false) { raceId.set($0) }
+    answerNextRequest(with: "", publishes: false, beforeResult: { raceId.set($0) })
     let raced = finish { betweenClient.fetch(itemId: 12, isCancelled: { false }, done: $0) }
-    expect(racePublished.value != nil, "the race ran past the deadline")
+    expect(racePublished.value != nil, "the hook published once the deadline had passed")
     expect(raced == .written(itemId: 12), "a result published between the reads is the answer")
     let racedMarked = raceId.value.map { FileManager.default.fileExists(atPath: paths.cancelled($0).path) } ?? true
     expect(!racedMarked, "a write that landed between the reads is not given up on")
