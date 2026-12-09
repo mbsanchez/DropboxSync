@@ -151,6 +151,9 @@ final class ExchangeClient {
     private let notification: String
     private let pollInterval: DispatchTimeInterval
     private let deadline: TimeInterval
+    /// Runs on every poll between the `.alive` read and the result read. A test seam: the checks use it to
+    /// publish a result and clear the mark exactly there. Nothing else passes it.
+    private let betweenReads: (String) -> Void
 
     /// `deadline` exists for a host that holds the lock and never answers. It is longer than the host's own
     /// bound on a download, and shorter than the host's sweep. While the host works on a write it touches
@@ -160,12 +163,14 @@ final class ExchangeClient {
         paths: ExchangePaths,
         notification: String,
         pollInterval: DispatchTimeInterval = .milliseconds(100),
-        deadline: TimeInterval = 600
+        deadline: TimeInterval = 600,
+        betweenReads: @escaping (String) -> Void = { _ in }
     ) {
         self.paths = paths
         self.notification = notification
         self.pollInterval = pollInterval
         self.deadline = deadline
+        self.betweenReads = betweenReads
     }
 
     /// Queues a request and calls `done` once, on a background queue. A host that is down answers now,
@@ -316,6 +321,11 @@ final class ExchangeClient {
         _ isCancelled: @escaping () -> Bool,
         _ done: @escaping (ExchangeOutcome) -> Void
     ) {
+        // Read before the result, not after: the host removes `.alive` only once its result is visible,
+        // so a mark found missing here means a result the read below will see. The other order lets the
+        // host publish and clear the mark between the two, and a write that landed is answered as retry.
+        let until = extended(giveUpAt, id: id)
+        betweenReads(id)
         if let data = try? Data(contentsOf: paths.result(id)) {
             try? FileManager.default.removeItem(at: paths.result(id))
             try? FileManager.default.removeItem(at: paths.alive(id))
@@ -336,7 +346,7 @@ final class ExchangeClient {
         } else if !hostIsRunning(lockPath: paths.lock) {
             early = .hostDown
         } else {
-            early = Date() >= extended(giveUpAt, id: id) ? .retry : nil
+            early = Date() >= until ? .retry : nil
         }
         if let early = early {
             try? FileManager.default.removeItem(at: paths.alive(id))

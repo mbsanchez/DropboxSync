@@ -47,8 +47,9 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(2);
 /// How often the sweep runs.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// What the sweep leaves alone. Longer than a download can take (bounded by a 300 s timeout). An upload
-/// can take longer: its `.alive` is touched every minute, so the sweep leaves that, and the extension
-/// stamps `.up` with the time of the copy, so an hour of upload goes by before the sweep could take it.
+/// can take longer: its `.alive` is touched every minute, so the sweep leaves that, and it leaves the
+/// write's `.up` too while that `.alive` exists, however old the copy is. A `.alive` nobody touches
+/// goes once it is this old, and its `.up` on the same pass or the next.
 const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 /// How long after an `Offline` or `Auth` answer the host lifts the system's throttling, so the system
 /// asks again. Still offline, it gets the same answer and this comes round again.
@@ -313,12 +314,19 @@ impl Exchange {
         })?;
         let temp = self.results().join(format!(".{id}.tmp"));
         fs::write(&temp, bytes)?;
+        #[cfg(test)]
+        tests::ON_PUBLISH.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook(id);
+            }
+        });
         fs::rename(&temp, self.results().join(format!("{id}.json")))?;
         Ok(())
     }
 
     /// Removes whatever is older than [`STALE_AFTER`]: results and staged files nobody collected, and
-    /// requests that were written and never renamed.
+    /// requests that were written and never renamed. A write's `.up` stays while its `.alive` does: the
+    /// write may still reopen it (a conflicted copy is uploaded from it).
     fn sweep(&self, now: SystemTime) -> usize {
         let mut removed = 0;
         for dir in [self.requests(), self.staging(), self.results()] {
@@ -326,11 +334,17 @@ impl Exchange {
                 continue;
             };
             for entry in entries.flatten() {
+                let path = entry.path();
+                let in_use = path.extension().is_some_and(|e| e == "up")
+                    && path.with_extension("alive").exists();
+                if in_use {
+                    continue;
+                }
                 let stale = entry
                     .metadata()
                     .and_then(|m| m.modified())
                     .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > STALE_AFTER));
-                if stale && fs::remove_file(entry.path()).is_ok() {
+                if stale && fs::remove_file(&path).is_ok() {
                     removed += 1;
                 }
             }
@@ -817,14 +831,13 @@ struct AnswerGuard<'a> {
 
 impl AnswerGuard<'_> {
     /// The final step of a request: nothing is left for a host to do if the extension gave up.
+    /// The `.alive` mark goes last, on every path: until the result is visible, a waiter that finds
+    /// no fresh mark past its deadline gives up, and a write that landed would be answered as retry.
     fn answer(mut self, outcome: &Outcome) {
         self.answered = true;
-        let _ = fs::remove_file(self.exchange.alive(self.id));
         if self.exchange.take_cancelled(self.id) {
             let _ = fs::remove_file(self.exchange.staged(self.id));
-            return;
-        }
-        if let Err(e) = self.exchange.publish(self.id, outcome) {
+        } else if let Err(e) = self.exchange.publish(self.id, outcome) {
             tracing::error!(error = %e, "File Provider exchange: could not publish the result");
             // The waiter will not take these. A short result may still fit where they did not.
             let _ = fs::remove_file(self.exchange.staged(self.id));
@@ -832,15 +845,16 @@ impl AnswerGuard<'_> {
                 let _ = self.exchange.publish(self.id, &Outcome::Retry);
             }
         }
+        let _ = fs::remove_file(self.exchange.alive(self.id));
     }
 }
 
 impl Drop for AnswerGuard<'_> {
     fn drop(&mut self) {
         if !self.answered {
-            let _ = fs::remove_file(self.exchange.alive(self.id));
             let _ = fs::remove_file(self.exchange.staged(self.id));
             let _ = self.exchange.publish(self.id, &Outcome::Retry);
+            let _ = fs::remove_file(self.exchange.alive(self.id));
         }
     }
 }
@@ -1544,8 +1558,9 @@ mod tests {
     /// touching is not given up on, however long one step takes; the touches stop with the keep-alive,
     /// and the answer clears the mark.
     ///
-    /// Proof this test can fail: a keep-alive that touches once fails the first assertion, and an answer
-    /// that leaves the mark fails the last. A drop that does not wait for the thread still passes: the
+    /// Proof this test can fail: a keep-alive that touches once fails "touched twice" or, when `first`
+    /// caught the mark between its creation and its first mtime, "touched again"; an answer that leaves
+    /// the mark fails the last assertion. A drop that does not wait for the thread still passes: the
     /// thread ends within moments anyway, and the race the join closes (a touch just after the answer
     /// cleared the mark) is too narrow to hit here.
     #[test]
@@ -1563,12 +1578,24 @@ mod tests {
                 .unwrap();
         };
 
+        // Polled rather than slept for, so a loaded machine slows the test down instead of failing it.
+        let within_5s = |done: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !done() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done()
+        };
+
         let keep_alive = KeepAlive::every(mark.clone(), Duration::from_millis(20));
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(within_5s(&|| mark.exists()), "touched at the start");
+        // Aged only after a second touch, so the first one cannot finish over the aged time and pass
+        // "touched again" without another touch.
+        let first = modified();
+        assert!(within_5s(&|| modified() != first), "touched twice");
         age();
-        std::thread::sleep(Duration::from_millis(100));
         assert!(
-            modified() > old + Duration::from_secs(3000),
+            within_5s(&|| modified() > old + Duration::from_secs(3000)),
             "touched again"
         );
         drop(keep_alive);
@@ -1583,6 +1610,90 @@ mod tests {
         }
         .answer(&Outcome::Retry);
         assert!(!w.exchange.alive(ID).exists());
+    }
+
+    type PublishHook = Option<Box<dyn Fn(&str)>>;
+
+    thread_local! {
+        /// Runs inside [`Exchange::publish`], just before the result becomes visible.
+        pub(super) static ON_PUBLISH: std::cell::RefCell<PublishHook> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Whether `.alive` was still there each time a result became visible for [`ID`].
+    fn alive_at_each_publish(w: &World, run: impl FnOnce()) -> Vec<bool> {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mark = w.exchange.alive(ID);
+        let record = seen.clone();
+        ON_PUBLISH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |id| {
+                if id == ID {
+                    record.borrow_mut().push(mark.exists());
+                }
+            }))
+        });
+        run();
+        ON_PUBLISH.with(|hook| hook.borrow_mut().take());
+        let seen = seen.borrow().clone();
+        seen
+    }
+
+    /// The extension gives up on a write past its deadline when it finds no fresh `.alive`
+    /// (`Exchange.swift`), unless a result is already there. So the mark stays until the result is
+    /// visible, or a long write that landed is answered as retry, and a conflicted one uploads a second
+    /// copy when the system sends it again (DBSYNC-120).
+    ///
+    /// Proof this test can fail: removing `.alive` before `publish`, in `answer` or in the drop.
+    #[test]
+    fn the_alive_mark_outlasts_the_publish_of_every_answer() {
+        let w = world(b"hello");
+        let answered = alive_at_each_publish(&w, || {
+            fs::write(w.exchange.alive(ID), b"").unwrap();
+            AnswerGuard {
+                exchange: &w.exchange,
+                id: ID,
+                answered: false,
+            }
+            .answer(&Outcome::Done);
+        });
+        assert_eq!(answered, [true], "answer");
+        assert!(!w.exchange.alive(ID).exists(), "answer clears the mark");
+
+        let dropped = alive_at_each_publish(&w, || {
+            fs::write(w.exchange.alive(ID), b"").unwrap();
+            drop(AnswerGuard {
+                exchange: &w.exchange,
+                id: ID,
+                answered: false,
+            });
+        });
+        assert_eq!(dropped, [true], "drop");
+        assert!(!w.exchange.alive(ID).exists(), "drop clears the mark");
+    }
+
+    /// A write the extension gave up on publishes nothing, and still leaves no mark or bytes behind.
+    ///
+    /// Proof this test can fail: returning from the cancelled branch before the mark is removed.
+    #[test]
+    fn a_cancelled_write_clears_its_alive_mark_and_bytes() {
+        let w = world(b"hello");
+        fs::write(w.exchange.alive(ID), b"").unwrap();
+        fs::write(w.exchange.staged(ID), b"hello").unwrap();
+        fs::write(w.exchange.cancel_marker(ID), b"").unwrap();
+
+        let published = alive_at_each_publish(&w, || {
+            AnswerGuard {
+                exchange: &w.exchange,
+                id: ID,
+                answered: false,
+            }
+            .answer(&Outcome::Done);
+        });
+
+        assert!(published.is_empty());
+        assert!(!w.exchange.alive(ID).exists());
+        assert!(!w.exchange.staged(ID).exists());
+        assert!(!w.exchange.cancel_marker(ID).exists());
     }
 
     /// A write that reaches a host whose Dropbox is not in Finder (the user left) is not sent: it would
@@ -1730,6 +1841,39 @@ mod tests {
         let later = SystemTime::now() + STALE_AFTER + Duration::from_secs(60);
         assert_eq!(w.exchange.sweep(later), 3);
         assert!(!staged.exists() && !result.exists() && !request.exists());
+    }
+
+    /// An upload can outlast [`STALE_AFTER`], and a conflicted one reopens its `.up` at the end to upload
+    /// the copy, so the sweep leaves the `.up` while the write's `.alive` is there. Once the write is gone
+    /// and nobody touches the `.alive`, both go (DBSYNC-120).
+    ///
+    /// Proof this test can fail: sweeping `.up` by its age alone fails the first assertion; skipping
+    /// every `.up` fails the last.
+    #[test]
+    fn the_sweep_leaves_the_up_of_a_write_that_is_alive() {
+        let w = world(b"hello");
+        let up = w.exchange.outgoing(ID);
+        let alive = w.exchange.alive(ID);
+        fs::write(&up, b"x").unwrap();
+        fs::write(&alive, b"").unwrap();
+        let later = SystemTime::now() + STALE_AFTER + Duration::from_secs(60);
+        // Touched by the keep-alive a moment before the sweep.
+        File::options()
+            .write(true)
+            .open(&alive)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+
+        assert_eq!(w.exchange.sweep(later), 0);
+        assert!(up.exists() && alive.exists());
+
+        // The write ended without clearing its mark, and nobody touched it for an hour.
+        let much_later = later + STALE_AFTER + Duration::from_secs(60);
+        w.exchange.sweep(much_later);
+        w.exchange.sweep(much_later);
+        assert!(!alive.exists(), "the mark goes when stale");
+        assert!(!up.exists(), "and the bytes with it");
     }
 
     /// The extension relies on this: while a host holds the lock a shared attempt fails, and once the
