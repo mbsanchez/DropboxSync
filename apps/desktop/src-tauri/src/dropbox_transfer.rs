@@ -239,26 +239,101 @@ pub(crate) fn fp_write_lane() -> AppResult<std::sync::MutexGuard<'static, ()>> {
 pub(crate) fn post_content_session(
     state: &AppState,
     commit: &serde_json::Value,
-    mut file: File,
+    file: File,
     len: u64,
     abandoned: &dyn Fn() -> bool,
 ) -> AppResult<serde_json::Value> {
+    send_session(
+        &mut || get_access_token(state),
+        &DropboxSession(&state.http_client),
+        commit,
+        file,
+        len,
+        UPLOAD_CHUNK_SIZE,
+        abandoned,
+    )
+}
+
+/// The three requests of an upload session. Dropbox in the app; a recorder in tests.
+#[cfg(target_os = "macos")]
+trait SessionRequests {
+    fn start(&self, token: &str) -> AppResult<String>;
+    fn append(&self, token: &str, session: &str, offset: u64, chunk: &[u8]) -> AppResult<()>;
+    fn finish(
+        &self,
+        token: &str,
+        arg: &serde_json::Value,
+        last: Vec<u8>,
+    ) -> AppResult<serde_json::Value>;
+}
+
+#[cfg(target_os = "macos")]
+struct DropboxSession<'a>(&'a Client);
+
+#[cfg(target_os = "macos")]
+impl SessionRequests for DropboxSession<'_> {
+    fn start(&self, token: &str) -> AppResult<String> {
+        start_upload_session(self.0, token)
+    }
+
+    fn append(&self, token: &str, session: &str, offset: u64, chunk: &[u8]) -> AppResult<()> {
+        append_upload_chunk(self.0, token, session, offset, chunk)
+    }
+
+    fn finish(
+        &self,
+        token: &str,
+        arg: &serde_json::Value,
+        last: Vec<u8>,
+    ) -> AppResult<serde_json::Value> {
+        let resp = self
+            .0
+            .post("https://content.dropboxapi.com/2/files/upload_session/finish")
+            .bearer_auth(token)
+            .header("Dropbox-API-Arg", arg.to_string())
+            .header("Content-Type", "application/octet-stream")
+            .body(last)
+            .timeout(Duration::from_secs(300))
+            .send()
+            .map_err(|e| {
+                AppError::Network(format!(
+                    "upload_session/finish failed: {}",
+                    describe_reqwest_error(&e)
+                ))
+            })?;
+        json_or_dropbox_error(resp, "upload_session/finish")
+    }
+}
+
+/// [`post_content_session`] with its token source and requests passed in. The token is asked for
+/// before every request and every retry of one, not once: a session can outlive the access token it started with, and the
+/// source (the session cache) refreshes it shortly before it expires (DBSYNC-120).
+#[cfg(target_os = "macos")]
+fn send_session(
+    token: &mut dyn FnMut() -> AppResult<zeroize::Zeroizing<String>>,
+    requests: &dyn SessionRequests,
+    commit: &serde_json::Value,
+    mut file: impl Read,
+    len: u64,
+    chunk_size: usize,
+    abandoned: &dyn Fn() -> bool,
+) -> AppResult<serde_json::Value> {
     let gave_up = || AppError::Other("the extension stopped waiting".into());
-    let client = &state.http_client;
-    let token = get_access_token(state)?;
+    // Asked for inside each attempt: one append can run for minutes with its retries, longer than the
+    // margin before expiry at which the source refreshes.
     let session = retry_transient("upload_session/start", 4, || {
-        start_upload_session(client, token.as_str())
+        requests.start(token()?.as_str())
     })?;
-    let (appends, last_offset) = session_plan(len, UPLOAD_CHUNK_SIZE as u64);
-    let mut buf = vec![0u8; UPLOAD_CHUNK_SIZE];
+    let (appends, last_offset) = session_plan(len, chunk_size as u64);
+    let mut buf = vec![0u8; chunk_size];
     for i in 0..appends {
         if abandoned() {
             return Err(gave_up());
         }
         file.read_exact(&mut buf)?;
-        let offset = i * UPLOAD_CHUNK_SIZE as u64;
+        let offset = i * chunk_size as u64;
         retry_transient("upload_session/append_v2", 4, || {
-            append_upload_chunk(client, token.as_str(), &session, offset, &buf)
+            requests.append(token()?.as_str(), &session, offset, &buf)
         })?;
     }
     let mut last = vec![0u8; (len - last_offset) as usize];
@@ -271,21 +346,9 @@ pub(crate) fn post_content_session(
     if abandoned() {
         return Err(gave_up());
     }
-    let resp = client
-        .post("https://content.dropboxapi.com/2/files/upload_session/finish")
-        .bearer_auth(token.as_str())
-        .header("Dropbox-API-Arg", arg.to_string())
-        .header("Content-Type", "application/octet-stream")
-        .body(last)
-        .timeout(Duration::from_secs(300))
-        .send()
-        .map_err(|e| {
-            AppError::Network(format!(
-                "upload_session/finish failed: {}",
-                describe_reqwest_error(&e)
-            ))
-        })?;
-    json_or_dropbox_error(resp, "upload_session/finish")
+    // Under the lane, so a refresh here holds up other writes; before it, a long wait for the lane could
+    // outlast the margin before expiry.
+    requests.finish(token()?.as_str(), &arg, last)
 }
 
 /// How a session sends `len` bytes in chunks of `chunk`: the number of full appends, and the offset of
@@ -3147,7 +3210,140 @@ pub(crate) fn keep_tracing_dispatch_registry_multi() {
 
 #[cfg(all(test, target_os = "macos"))]
 mod session_plan_tests {
-    use super::session_plan;
+    use super::{send_session, session_plan, SessionRequests};
+    use crate::error::AppResult;
+    use std::cell::RefCell;
+
+    /// Records each request with the token it carried.
+    #[derive(Default)]
+    struct Recorder(RefCell<Vec<String>>);
+
+    impl SessionRequests for Recorder {
+        fn start(&self, token: &str) -> AppResult<String> {
+            self.0.borrow_mut().push(format!("start {token}"));
+            Ok("s1".into())
+        }
+
+        fn append(&self, token: &str, session: &str, offset: u64, chunk: &[u8]) -> AppResult<()> {
+            self.0.borrow_mut().push(format!(
+                "append {token} {session} {offset} {}",
+                String::from_utf8_lossy(chunk)
+            ));
+            Ok(())
+        }
+
+        fn finish(
+            &self,
+            token: &str,
+            arg: &serde_json::Value,
+            last: Vec<u8>,
+        ) -> AppResult<serde_json::Value> {
+            self.0.borrow_mut().push(format!(
+                "finish {token} {} {}",
+                arg["cursor"]["offset"],
+                String::from_utf8_lossy(&last)
+            ));
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    /// A retried append can run for minutes (a 120 s timeout per attempt, plus the waits), past the
+    /// margin at which the source refreshes, so each attempt asks for the token again (DBSYNC-120).
+    ///
+    /// Proof this test can fail: asking for the token once per append, outside the retry, sends the
+    /// retry with `t2`.
+    #[test]
+    fn a_retried_append_carries_a_fresh_token() {
+        struct FlakyOnce(Recorder, std::cell::Cell<bool>);
+        impl SessionRequests for FlakyOnce {
+            fn start(&self, token: &str) -> AppResult<String> {
+                self.0.start(token)
+            }
+            fn append(
+                &self,
+                token: &str,
+                session: &str,
+                offset: u64,
+                chunk: &[u8],
+            ) -> AppResult<()> {
+                self.0.append(token, session, offset, chunk)?;
+                if self.1.replace(false) {
+                    return Err(crate::error::AppError::Network("timed out".into()));
+                }
+                Ok(())
+            }
+            fn finish(
+                &self,
+                token: &str,
+                arg: &serde_json::Value,
+                last: Vec<u8>,
+            ) -> AppResult<serde_json::Value> {
+                self.0.finish(token, arg, last)
+            }
+        }
+        let mut issued = 0;
+        let mut token = || -> AppResult<zeroize::Zeroizing<String>> {
+            issued += 1;
+            Ok(zeroize::Zeroizing::new(format!("t{issued}")))
+        };
+        let requests = FlakyOnce(Recorder::default(), std::cell::Cell::new(true));
+
+        send_session(
+            &mut token,
+            &requests,
+            &serde_json::json!({ "path": "/a" }),
+            &b"aaaacc"[..],
+            6,
+            4,
+            &|| false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            requests.0 .0.into_inner(),
+            [
+                "start t1",
+                "append t2 s1 0 aaaa",
+                "append t3 s1 0 aaaa",
+                "finish t4 4 cc"
+            ]
+        );
+    }
+
+    /// An upload can outlive the access token it started with; each request asks the source for the
+    /// current one, so a refreshed token is used from the next request on (DBSYNC-120).
+    ///
+    /// Proof this test can fail: reading the token once before `start` sends `t1` everywhere.
+    #[test]
+    fn every_request_of_a_session_carries_the_current_token() {
+        let mut issued = 0;
+        let mut token = || -> AppResult<zeroize::Zeroizing<String>> {
+            issued += 1;
+            Ok(zeroize::Zeroizing::new(format!("t{issued}")))
+        };
+        let requests = Recorder::default();
+
+        send_session(
+            &mut token,
+            &requests,
+            &serde_json::json!({ "path": "/a" }),
+            &b"aaaabbbbcc"[..],
+            10,
+            4,
+            &|| false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            requests.0.into_inner(),
+            [
+                "start t1",
+                "append t2 s1 0 aaaa",
+                "append t3 s1 4 bbbb",
+                "finish t4 8 cc",
+            ]
+        );
+    }
 
     /// Every byte is sent once: the appends cover `0..offset`, `finish` carries the rest, never empty.
     ///
