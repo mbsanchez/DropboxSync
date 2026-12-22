@@ -62,7 +62,8 @@ pub(crate) enum WriteOutcome {
     ParentNotLive,
     /// Selective sync would hide the item: it would land on Dropbox and never show in Finder.
     Hidden,
-    /// The parent is not a live folder of the projection, or the name cannot be one.
+    /// Nothing was decided, and the system asks again: the parent is not a live folder of the projection
+    /// or the name cannot be one, Dropbox was busy, or the breaker still holds the delete.
     Retry,
     Failed(WriteFailure),
 }
@@ -335,19 +336,28 @@ pub(crate) fn delete_guarded(
     );
     match admission {
         Admission::Proceed => delete(&state.db, dropbox, item_id, base_version, seen),
-        Admission::ProceedConfirmed => {
-            // Marked before the call, so a duplicate request arriving meanwhile takes the answer too,
-            // and cleared once Dropbox answered for good.
-            DELETE_GUARD.unfinished(item_id);
-            let outcome = delete(&state.db, dropbox, item_id, base_version, seen);
-            if !matches!(outcome, WriteOutcome::Retry | WriteOutcome::Failed(_)) {
-                DELETE_GUARD.finished(item_id);
-            }
-            outcome
-        }
+        Admission::ProceedConfirmed => send_confirmed(&DELETE_GUARD, item_id, || {
+            delete(&state.db, dropbox, item_id, base_version, seen)
+        }),
         Admission::Refuse => WriteOutcome::DeletionRejected,
         Admission::StillHeld => WriteOutcome::Retry,
     }
+}
+
+/// A delete the user confirmed. Marked before the call, so a duplicate request arriving meanwhile takes
+/// the answer too, and cleared once Dropbox answered for good: an outcome the system asks again about
+/// (a busy Dropbox, offline) keeps the answer for the retry.
+fn send_confirmed(
+    guard: &DeleteGuard,
+    item_id: i64,
+    send: impl FnOnce() -> WriteOutcome,
+) -> WriteOutcome {
+    guard.unfinished(item_id);
+    let outcome = send();
+    if !matches!(outcome, WriteOutcome::Retry | WriteOutcome::Failed(_)) {
+        guard.finished(item_id);
+    }
+    outcome
 }
 
 /// Deletes the item. `base_version` is the content the system had: a file edited on Dropbox since is
@@ -387,7 +397,17 @@ pub(crate) fn delete(
     match dropbox.delete(&target.path, rev) {
         Ok(()) => {}
         Err(e) if is_not_found(&e) => {}
-        // A file whose rev moved on since: Dropbox keeps it, and so does the system.
+        // Dropbox is busy with other writes in the namespace: nothing was decided, so the system asks
+        // again, and under a confirmed mass deletion the item keeps its answer (DBSYNC-124).
+        Err(AppError::Dropbox {
+            status: 409,
+            message,
+        }) if is_busy(&message) => {
+            crate::error::log_delete_refusal("File Provider", &message);
+            return WriteOutcome::Retry;
+        }
+        // Any other 409 keeps the item, and the system restores it: a file whose rev moved on since
+        // (`path_write/conflict/file/`, captured), and every shape not known to be transient.
         Err(AppError::Dropbox {
             status: 409,
             message,
@@ -829,6 +849,17 @@ fn folder_changed_unseen(db: &Db, item_id: i64, seen: Seen) -> AppResult<bool> {
     };
     let state = db.projection_state()?;
     Ok(changed || state.generation != seen.generation || seen.seq > state.seq)
+}
+
+/// Whether a delete 409 is Dropbox's transient `too_many_write_operations`, at the top of the
+/// `DeleteError` or inside its `path_write`. The shape comes from the API spec (`files.stone`): it never
+/// showed up in a capture: the host sends writes to Dropbox one at a time ([`write_lane`]), and a
+/// 3000-file Finder delete produced no 409 (DBSYNC-124, 2026-12-15).
+fn is_busy(message: &str) -> bool {
+    crate::file_provider_exchange::error_summary(message).is_some_and(|s| {
+        s.starts_with("too_many_write_operations")
+            || s.starts_with("path_write/too_many_write_operations")
+    })
 }
 
 fn is_not_found(error: &AppError) -> bool {
@@ -1485,31 +1516,95 @@ mod tests {
         assert!(db.projection_write_target(item_id).unwrap().is_some());
     }
 
+    /// Verbatim from a live `files/delete_v2` of 2026-12-15 (GitHub #243): a file changed on dropbox.com,
+    /// deleted with the rev Finder still had.
+    const STALE_REV_DELETE_BODY: &str = r#"{"error":{".tag":"path_write","path_write":{".tag":"conflict","conflict":{".tag":"file"}}},"error_summary":"path_write/conflict/file/"}"#;
+
+    /// Verbatim from a live `files/delete_v2` of 2026-12-15 (GitHub #243): a folder sent with a
+    /// `parent_rev`. Reached when the item is a folder on Dropbox that the projection still holds as a
+    /// file: a file replaced by a folder of its name on dropbox.com, deleted before the delta lands.
+    const FOLDER_PARENT_REV_DELETE_BODY: &str = r#"{"error":{".tag":"path_lookup","path_lookup":{".tag":"not_file"}},"error_summary":"path_lookup/not_file/"}"#;
+
+    /// From the API spec (`files.stone`, `DeleteError` and `WriteError`), never captured: the host sends
+    /// writes one at a time, and a 3000-file delete produced no 409 (2026-12-15).
+    const BUSY_DELETE_BODIES: [&str; 2] = [
+        r#"{"error":{".tag":"too_many_write_operations"},"error_summary":"too_many_write_operations/"}"#,
+        r#"{"error":{".tag":"path_write","path_write":{".tag":"too_many_write_operations"}},"error_summary":"path_write/too_many_write_operations/"}"#,
+    ];
+
+    fn delete_409(body: &str) -> AppResult<DropboxEntry> {
+        Err(AppError::Dropbox {
+            status: 409,
+            message: format!("files/delete_v2: {body}"),
+        })
+    }
+
     #[test]
     fn a_delete_dropbox_refuses_for_its_rev_is_rejected() {
         let (_dir, db) = db();
         let (item_id, base) = with_file(&db);
-        let fake = Fake::answering(Err(AppError::Dropbox {
-            status: 409,
-            message: r#"files/delete_v2: {"error_summary": "path_lookup/..", "error": {}}"#.into(),
-        }));
+        let fake = Fake::answering(delete_409(STALE_REV_DELETE_BODY));
 
         assert_eq!(
             delete(&db, &fake, item_id, &base, None),
             WriteOutcome::DeletionRejected
         );
+        assert!(db.projection_write_target(item_id).unwrap().is_some());
+    }
+
+    /// A refusal that is not known to be transient keeps the item; none of them is asked again.
+    ///
+    /// Proof this test can fail: retrying every 409, or taking `not_file` for `not_found`.
+    #[test]
+    fn every_permanent_delete_409_is_rejected() {
+        let permanent = [
+            FOLDER_PARENT_REV_DELETE_BODY,
+            r#"{"error":{".tag":"too_many_files"},"error_summary":"too_many_files/"}"#,
+            r#"{"error":{".tag":"path_write","path_write":{".tag":"no_write_permission"}},"error_summary":"path_write/no_write_permission/"}"#,
+            r#"{"error":{".tag":"something_new"},"error_summary":"something_new/"}"#,
+            "no body Dropbox documents",
+        ];
+        for body in permanent {
+            let (_dir, db) = db();
+            let (item_id, base) = with_file(&db);
+            let fake = Fake::answering(delete_409(body));
+
+            assert_eq!(
+                delete(&db, &fake, item_id, &base, None),
+                WriteOutcome::DeletionRejected,
+                "{body}"
+            );
+        }
+    }
+
+    /// DBSYNC-124: a busy Dropbox decided nothing. Rejected, the system restored a file the user had
+    /// confirmed deleting.
+    ///
+    /// Proof this test can fail: without the `is_busy` arm it answers `DeletionRejected`.
+    #[test]
+    fn a_delete_dropbox_is_too_busy_for_is_asked_again() {
+        for body in BUSY_DELETE_BODIES {
+            let (_dir, db) = db();
+            let (item_id, base) = with_file(&db);
+            let fake = Fake::answering(delete_409(body));
+
+            assert_eq!(
+                delete(&db, &fake, item_id, &base, None),
+                WriteOutcome::Retry,
+                "{body}"
+            );
+            assert!(db.projection_write_target(item_id).unwrap().is_some());
+        }
     }
 
     #[test]
     fn a_delete_of_something_already_gone_succeeds() {
         let (_dir, db) = db();
         let (item_id, base) = with_file(&db);
-        let gone = Fake::answering(Err(AppError::Dropbox {
-            status: 409,
-            message:
-                r#"files/delete_v2: {"error_summary": "path_lookup/not_found/..", "error": {}}"#
-                    .into(),
-        }));
+        // Spec-derived: no `not_found` delete was captured.
+        let gone = Fake::answering(delete_409(
+            r#"{"error":{".tag":"path_lookup","path_lookup":{".tag":"not_found"}},"error_summary":"path_lookup/not_found/"}"#,
+        ));
         assert_eq!(
             delete(&db, &gone, item_id, &base, None),
             WriteOutcome::Deleted
@@ -2669,6 +2764,43 @@ mod tests {
             .iter()
             .all(|a| *a == Admission::ProceedConfirmed));
         assert_eq!(decisions.holds.load(Ordering::SeqCst), 1, "asked once");
+    }
+
+    /// DBSYNC-124: under a confirmed mass deletion, a delete Dropbox was too busy for comes back with its
+    /// answer, and the user is not asked again. A refused one is done with.
+    ///
+    /// Proof this test can fail: without the `is_busy` arm the 409 is a rejection, the item is finished,
+    /// and its retry is a new delete; finishing on `Retry` does the same.
+    #[test]
+    fn a_confirmed_delete_dropbox_was_too_busy_for_keeps_its_answer() {
+        let (guard, decisions) = decided(true);
+        let (_dir, db) = db();
+        let (item_id, base) = with_file(&db);
+        let busy = Fake::answering(delete_409(BUSY_DELETE_BODIES[0]));
+
+        let outcome = send_confirmed(&guard, item_id, || delete(&db, &busy, item_id, &base, None));
+        assert_eq!(outcome, WriteOutcome::Retry);
+        assert!(guard.involves(item_id), "the answer waits for the retry");
+        std::thread::sleep(FAST.settle * 3);
+
+        let retry = guard.admit(
+            item_id,
+            1,
+            100,
+            &FAST,
+            &*decisions,
+            &Instant::now,
+            &std::thread::sleep,
+        );
+        assert_eq!(retry, Admission::ProceedConfirmed);
+        assert_eq!(decisions.holds.load(Ordering::SeqCst), 1, "asked once");
+
+        let refused = Fake::answering(delete_409(STALE_REV_DELETE_BODY));
+        let outcome = send_confirmed(&guard, item_id, || {
+            delete(&db, &refused, item_id, &base, None)
+        });
+        assert_eq!(outcome, WriteOutcome::DeletionRejected);
+        assert!(!guard.involves(item_id), "a refusal is final");
     }
 
     /// Measured live: the banner said 32 of a 50-file selection. The rest join the held burst, and the
