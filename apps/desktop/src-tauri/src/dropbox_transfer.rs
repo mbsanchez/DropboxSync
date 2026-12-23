@@ -2320,10 +2320,9 @@ pub(crate) fn classify_delete_response(status_success: bool, body: &str) -> Dele
         tracing::info!("remote delete: Dropbox rejects the name (path_lookup/malformed_path), so it cannot exist there");
         return DeleteOutcome::AlreadyGone;
     }
-    // parent_rev mismatch: Dropbox has no dedicated DeleteError tag for it
-    // (verified against files.stone). Best-available signal is the contiguous
-    // `path_write/conflict` error_summary. Match defensively; confirm the exact
-    // live body via manual QA before closing.
+    // A `parent_rev` that is no longer the file's rev: `path_write/conflict/file/`, captured live on
+    // 2026-12-15 (DBSYNC-124, GitHub #243). Anything else, `too_many_write_operations` included (from
+    // the API spec, never captured), is an `Error`: a job retries it up to its 5 attempts.
     if body.contains("path_write/conflict") {
         return DeleteOutcome::RevConflict;
     }
@@ -3624,23 +3623,36 @@ mod tests {
     fn the_two_delete_noop_outcomes_are_not_the_same_outcome() {
         assert_ne!(
             classify_delete_response(false, r#"{"error_summary":"path_lookup/not_found/.."}"#),
-            classify_delete_response(false, r#"{"error_summary":"path_write/conflict/.."}"#),
+            classify_delete_response(false, STALE_REV_DELETE_BODY),
             "both drop the job, but they say opposite things about whether Dropbox has the \
              path — and only one of them licenses clearing the index row"
         );
     }
 
+    /// Verbatim from a live `files/delete_v2` of 2026-12-15 (GitHub #243): a file changed on Dropbox,
+    /// deleted with a `parent_rev` that was no longer its rev.
+    const STALE_REV_DELETE_BODY: &str = r#"{"error":{".tag":"path_write","path_write":{".tag":"conflict","conflict":{".tag":"file"}}},"error_summary":"path_write/conflict/file/"}"#;
+
+    /// Verbatim from a live `files/delete_v2` of 2026-12-15 (GitHub #243): a folder sent with a
+    /// `parent_rev`. Reached when the path is a folder on Dropbox that the index still holds as a file.
+    /// The folder stays on Dropbox.
+    const FOLDER_PARENT_REV_DELETE_BODY: &str = r#"{"error":{".tag":"path_lookup","path_lookup":{".tag":"not_file"}},"error_summary":"path_lookup/not_file/"}"#;
+
     #[test]
     fn classify_delete_response_path_write_conflict_is_noop() {
-        // This body shape is reconstructed from the `files.stone` API spec
-        // (WriteError::conflict / WriteConflictError::file), not an observed
-        // live response — the exact `parent_rev`-mismatch body must be
-        // confirmed via manual QA (see PR description) before this match is
-        // considered final.
-        let body = r#"{"error_summary":"path_write/conflict/..","error":{".tag":"path_write","path_write":{".tag":"conflict","conflict":{".tag":"file"}}}}"#;
         assert_eq!(
-            classify_delete_response(false, body),
+            classify_delete_response(false, STALE_REV_DELETE_BODY),
             DeleteOutcome::RevConflict
+        );
+    }
+
+    /// `not_file` says the path is there: settling it as gone would clear the row of a folder Dropbox
+    /// still has. Proof this test can fail: settling every `path_lookup/` 409 as gone.
+    #[test]
+    fn classify_delete_response_not_file_is_not_already_gone() {
+        assert_ne!(
+            classify_delete_response(false, FOLDER_PARENT_REV_DELETE_BODY),
+            DeleteOutcome::AlreadyGone
         );
     }
 
@@ -4544,7 +4556,8 @@ mod tests {
         assert!(!refusal(
             r#"{"error_summary":"path_lookup/malformed_path/"}"#
         ));
-        assert!(refusal(r#"{"error_summary":"path_write/conflict/"}"#));
+        assert!(refusal(STALE_REV_DELETE_BODY));
+        assert!(refusal(FOLDER_PARENT_REV_DELETE_BODY));
         assert!(refusal(r#"{"error_summary":"too_many_write_operations/"}"#));
         assert!(!is_delete_refusal(
             500,
