@@ -16,8 +16,7 @@ export function useStartupRequirements(pushLog: (line: string) => void) {
   const [syncFolderOk, setSyncFolderOk] = useState(false);
   const [syncFolder, setSyncFolder] = useState("");
   const [fileProvider, setFileProvider] = useState(false);
-  // Starts as "notApplicable" so nothing is warned about before the first read lands
-  // (DBSYNC-86). Defaulting to "disabled" would flash a banner on every launch.
+  // Starts as "notApplicable" so nothing is warned about before the first read lands.
   const [finderExtension, setFinderExtension] =
     useState<FinderExtensionState>("notApplicable");
 

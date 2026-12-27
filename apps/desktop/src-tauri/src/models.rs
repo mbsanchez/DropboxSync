@@ -154,9 +154,8 @@ pub(crate) struct StartupRequirementsResponse {
     pub auth_ok: bool,
     pub sync_folder_ok: bool,
     pub sync_folder: Option<String>,
-    /// Whether the Finder Sync extension is switched on (DBSYNC-86). Rides here rather than in
-    /// its own command because the UI already re-reads this shape on window focus, which is
-    /// exactly when `FinderSync.h` says to re-check.
+    /// Whether macOS is running the app translocated, which can break Finder integration (DBSYNC-88).
+    /// Rides here rather than in its own command because the UI already re-reads this shape.
     pub finder_extension: crate::finder_extension::FinderExtensionState,
     /// The files live in the File Provider domain, not in a sync folder (macOS, DBSYNC-98): onboarding
     /// asks for no folder, and `sync_folder` is the domain's folder as macOS shows it.

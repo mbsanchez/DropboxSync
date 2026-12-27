@@ -1,23 +1,13 @@
 import type { SyncHealth } from "@dropbox-sync/shared";
 
 /**
- * Whether the user has switched the Finder Sync extension on (DBSYNC-86).
+ * What to say about Finder integration.
  *
- * Three states rather than a boolean on purpose: `notApplicable` means "not macOS, or we could
- * not tell", and must never be treated as `disabled` — a Windows user has no Finder extension
- * to configure and must not be warned about one.
+ * `translocated`: macOS is running the app from an App Translocation mount (detected since DBSYNC-88), a
+ * temporary copy. The File Provider README says the extension is not found from there; this is not
+ * verified on a live run here. `notApplicable`: nothing to say, and always the value off macOS. The names predate DBSYNC-123, which removed the Finder Sync extension.
  */
-export type FinderExtensionState =
-  | "enabled"
-  | "disabled"
-  /**
-   * The app is running from a macOS App Translocation mount, so it cannot know the
-   * extension's real state — it would be asking about a temporary copy of itself
-   * (DBSYNC-88). Kept separate from "disabled", which would be a false alarm, and from
-   * "notApplicable", which would say nothing while the user has a real, fixable problem.
-   */
-  | "translocated"
-  | "notApplicable";
+export type FinderExtensionState = "translocated" | "notApplicable";
 
 export type StartupRequirements = {
   authOk: boolean;

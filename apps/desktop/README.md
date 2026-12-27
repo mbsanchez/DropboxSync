@@ -6,18 +6,18 @@ Desktop client built with Tauri + React + Rust for Dropbox synchronization, with
 - Local index + remote index + queued sync jobs
 - Tray-first UX
 - `.cloudsc` placeholder support
+- macOS File Provider extension (`.appex`)
 - Native shell overlay scaffolding:
-  - macOS Finder Sync extension (`.appex`)
   - Windows Explorer overlay contract docs
 
 ## Project structure
 
 - `src/`: React UI (Vite)
 - `src-tauri/src/`: Rust backend (sync engine, Dropbox API, storage, commands)
-- `src-tauri/src/overlay_state.rs`: computes `overlay_state.json` for native overlays
-- `native/macos/FinderSyncExtension/`: Finder Sync extension project + build script
+- `src-tauri/src/overlay_state.rs`: computes `overlay_state.json` for native overlays (not on macOS)
+- `native/macos/FileProviderExtension/`: File Provider extension project + build script
 - `native/windows/shell-overlay/`: Windows overlay implementation notes
-- `scripts/tauri-before-build.mjs`: pre-bundle hook for frontend + Finder extension
+- `scripts/tauri-before-build.mjs`: pre-bundle hook for frontend + File Provider extension
 
 ## Requirements
 
@@ -25,7 +25,7 @@ Desktop client built with Tauri + React + Rust for Dropbox synchronization, with
 - Rust toolchain
 - On macOS:
   - Xcode Command Line Tools for standard Rust/Tauri builds
-  - Full Xcode for Finder Sync extension (`.appex`) builds
+  - Full Xcode for File Provider extension (`.appex`) builds
 
 ## Install
 
@@ -107,24 +107,26 @@ npm run bundle:dev
 `beforeBuildCommand` runs `npm run tauri:before-build`, which does:
 
 1. `npm run build` (frontend)
-2. on macOS only: `npm run build:finder-sync`
+2. on macOS only: renders the host entitlements, then `npm run build:file-provider`
 
-### Finder Sync extension only (macOS)
+### File Provider extension only (macOS)
 
 ```bash
-npm run build:finder-sync
+npm run build:file-provider
 ```
 
 Output:
 
-- `native/macos/FinderSyncExtension/build/DropboxSyncFinderSync.appex`
+- `native/macos/FileProviderExtension/build/DropboxSyncFileProvider.appex`
 
 Optional:
 
 ```bash
-CONFIGURATION=Debug npm run build:finder-sync
-APPLE_TEAM_ID=XXXXXXXXXX npm run build:finder-sync
+CONFIGURATION=Debug npm run build:file-provider
+APPLE_TEAM_ID=<TEAM_ID> npm run build:file-provider
 ```
+
+See `native/macos/FileProviderExtension/README.md`.
 
 ## Native overlay integration
 
@@ -132,10 +134,9 @@ APPLE_TEAM_ID=XXXXXXXXXX npm run build:finder-sync
 
 The Rust backend writes:
 
-- macOS: `~/Library/Group Containers/<TEAM_ID>.com.dropboxsyncdesktop/Library/Application Support/DropboxSyncDesktop/overlay_state.json` (the App Group container, DBSYNC-97; `app.db` and the logs live beside it)
 - Windows: `%LOCALAPPDATA%\\DropboxSyncDesktop\\overlay_state.json`
 
-A working macOS build needs `APPLE_TEAM_ID` (it names the App Group) and the signing identity (`APPLE_SIGNING_IDENTITY`). Put `APPLE_TEAM_ID` in `apps/desktop/.env` (gitignored; see `.env.example`) or export it. Without it, or in an unsigned or ad-hoc build (`tauri dev`, `bundle:dev` without an identity) whose entitlements lack the group, the app fails at startup because it cannot resolve its data directory (it checks its own signature first and never touches the container). Team ID: see `native/macos/FinderSyncExtension/README.md` (App Group ADR).
+macOS writes no `overlay_state.json` (DBSYNC-98): Finder shows sync state natively through File Provider.
 
 Schema summary:
 
@@ -147,7 +148,9 @@ Schema summary:
 ### macOS Finder
 
 - `bundle.macOS.files` in `src-tauri/tauri.conf.json` copies the built `.appex` into:
-  - `DropboxSyncDesktop.app/Contents/PlugIns/DropboxSyncFinderSync.appex`
+  - `DropboxSyncDesktop.app/Contents/PlugIns/DropboxSyncFileProvider.appex`
+
+A working macOS build needs `APPLE_TEAM_ID` (it names the App Group) and the signing identity (`APPLE_SIGNING_IDENTITY`). Put `APPLE_TEAM_ID` in `apps/desktop/.env` (gitignored; see `.env.example`) or export it. Without it, or in an unsigned or ad-hoc build (`tauri dev`, `bundle:dev` without an identity) whose entitlements lack the group, the app fails at startup because it cannot resolve its data directory (it checks its own signature first and never touches the container). Team ID and signing rules: see [ADR-0005](../../docs/adr/0005-macos-app-sandbox-app-group-and-signing.md). The data directory (`app.db`, logs, the File Provider exchange directory) is `<group container>/Library/Application Support/DropboxSyncDesktop/`, where the group container is `~/Library/Group Containers/<TEAM_ID>.com.dropboxsyncdesktop/`.
 
 ### Windows Explorer
 
@@ -168,12 +171,11 @@ Schema summary:
 
 ## Troubleshooting
 
-- **`beforeBuildCommand` fails on Finder build**:
+- **`beforeBuildCommand` fails on the File Provider build**:
   - Ensure full Xcode is installed and selected:
     - `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`
-- **Finder extension compiles but no badges**:
-  - Confirm extension is enabled in System Settings > Extensions > Finder
-  - Verify `overlay_state.json` exists and updates
+- **The Dropbox folder does not appear in Finder**:
+  - See *If the domain does not mount* in `native/macos/FileProviderExtension/README.md`
 - **macOS signing issues**:
   - Ad-hoc signing is not enough for production-like extension behavior
   - Use a valid signing identity and consistent team for app + extension
@@ -187,4 +189,4 @@ Schema summary:
 - `npm run dev:mac` (macOS: build app bundle and open it)
 - `npm run bundle:win` / `npm run dev:win` (Windows: release `.exe` only, no NSIS/MSI installer; `dev:win` also launches it)
 - `npm run tauri:before-build`
-- `npm run build:finder-sync`
+- `npm run build:file-provider`

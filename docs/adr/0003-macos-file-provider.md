@@ -10,6 +10,11 @@ mappings, and the rollout switch are recorded in
 [ADR-0004](0004-host-is-the-single-dropbox-client.md). The App Group and notarization are now proven
 (#229 / PR #230) for the host and the Finder Sync appex, and Finder Sync stops monitoring on macOS at the cutover.
 
+**Amended 2026-12-24 (DBSYNC-123):** the Finder Sync appex is removed, and File Provider is the only appex in
+the macOS bundle. The sandbox, App Group and signing rules its README held are now in
+[ADR-0005](0005-macos-app-sandbox-app-group-and-signing.md). Mentions of Finder Sync below record what was
+true when they were written.
+
 Written in English, unlike ADR-0001 and ADR-0002. The repository policy is English for
 commits and code comments; the two earlier ADRs predate that being applied consistently.
 Flagged rather than decided silently — say so if they should be Spanish instead.
@@ -37,6 +42,10 @@ the recurring cause was a check that passes identically whether the thing works 
 on the maintainer's Mac ship one of each — Dropbox (`DropboxFileProvider.appex` +
 `garcon.appex`) and OneDrive. *Verified with `PlistBuddy` on the installed bundles.* The Finder
 Sync work from DBSYNC-72 and DBSYNC-76 survives either outcome.
+*(Amended 2026-12-24, DBSYNC-123: the appex did not survive, because it monitored nothing after the cutover and
+was removed (ADR-0004, *Merge ordering*); its sandbox, App Group and signing rules carry on in
+[ADR-0005](0005-macos-app-sandbox-app-group-and-signing.md). "Complementary" describes the reference clients:
+on macOS 26, shipping our File Provider appex kept our Finder Sync appex disabled.)*
 
 **Our distribution model works.** Both reference providers are signed `Developer ID Application`
 with hardened runtime, not App Store. Our own spike appex built, signed as
@@ -110,7 +119,7 @@ This covers the host and the Finder Sync appex only. It says nothing about a Fil
 appex in the bundle, or a File Provider domain; those are the first things DBSYNC-95 slice 1 has to prove.
 
 The literal team ID is no longer kept in this repository's tree; the build takes it from `APPLE_TEAM_ID`.
-Team ID: see `apps/desktop/native/macos/FinderSyncExtension/README.md` (App Group ADR).
+Team ID: see [ADR-0005](0005-macos-app-sandbox-app-group-and-signing.md). *(Repointed 2026-12-24, DBSYNC-123.)*
 
 **Timing.** The only tag, `v0.1.0-rc1`, is an unpublished draft. There are no users to migrate
 today, and there will be after the first real release.
@@ -238,6 +247,7 @@ The 121 production references stay; what changes is that macOS stops being one o
 Provider shows sync state natively, so at the cutover slice the Finder Sync extension stops monitoring on
 macOS. Deleting the appex is a separate ticket, not part of DBSYNC-95. Until the cutover nothing changes:
 the work from DBSYNC-72 and DBSYNC-76 keeps running beside the switched-off File Provider path.
+*(Amended 2026-12-24, DBSYNC-123: the cutover happened and the appex has since been deleted.)*
 
 **The folder relocation copies nothing.** The macOS sync root moves to the new domain and the
 content re-downloads from Dropbox; there is no migration code, no copy step and no data to keep

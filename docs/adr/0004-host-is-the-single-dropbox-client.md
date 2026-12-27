@@ -6,6 +6,10 @@
 [ADR-0003](0003-macos-file-provider.md), which decided to adopt File Provider on macOS and left the process
 model open. This ADR fixes it. Written in English, per the repository policy.
 
+**Amended 2026-12-24 (DBSYNC-123):** the Finder Sync appex is removed. The sandbox, App Group and signing rules
+are in [ADR-0005](0005-macos-app-sandbox-app-group-and-signing.md). Mentions of Finder Sync below record what
+was true when they were written.
+
 ## Context
 
 ADR-0003 settled the direction: macOS moves from `.cloudsc` sidecars to an
@@ -556,7 +560,7 @@ check each of them with a folder stored and work waiting in it, except the `.clo
 a running app. The longpoll runs for the projection there and for the sync folder elsewhere, never for both;
 `set_sync_folder` refuses, and *Sync now* answers that there is nothing to run. The `.cloudsc` file association moved to `tauri.windows.conf.json` and
 `tauri.linux.conf.json`, so a macOS bundle declares none, and the Finder Sync extension sets an empty
-`directoryURLs` and reads nothing.
+`directoryURLs` and reads nothing. *(Amended 2026-12-24, DBSYNC-123: the appex has been removed.)*
 
 ## Consequences
 
@@ -571,7 +575,8 @@ a running app. The longpoll runs for the projection there and for the sync folde
   reads through a read-only connection. WAL and `-shm` under the sandbox need checking when the read path is
   built (slice 2).
 - The Finder Sync extension stops monitoring on macOS at the cutover; deleting the appex is a separate ticket
-  (ADR-0003, amended).
+  (ADR-0003, amended). *(Amended 2026-12-24: DBSYNC-123 removed it. The sandbox, App Group and signing rules
+  are in [ADR-0005](0005-macos-app-sandbox-app-group-and-signing.md).)*
 - `.cloudsc` code is not deleted; Windows still uses it.
 
 ## Not verified

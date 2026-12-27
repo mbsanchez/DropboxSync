@@ -880,9 +880,9 @@ pub(crate) fn list_cloudsc_placeholders(
 /// overlay refresh runs on every pass of the sync queue, so paying N file reads there
 /// would be N reads per refresh for data nobody looks at.
 ///
-/// **The `.cloudsc` suffix stays on.** `requestBadgeIdentifier(for:)` in the Finder Sync
-/// extension derives the path relative to the sync root exactly as it appears on disk and
-/// looks it up verbatim, so a key without the suffix can never match (DBSYNC-80).
+/// **The `.cloudsc` suffix stays on.** Until DBSYNC-123 the macOS Finder Sync extension looked
+/// keys up verbatim, as the path relative to the sync root appears on disk, so a key without the
+/// suffix never matched (DBSYNC-80). A future badge reader must be given the same keys.
 ///
 /// Folder placeholders are included: a dehydrated directory is itself a regular file on
 /// disk holding the placeholder record, so `is_file()` accepts both kinds.
@@ -2401,7 +2401,7 @@ mod tests {
         );
         assert!(
             !state.db.data_dir().join("overlay_state.json").exists(),
-            "no overlay state for Finder Sync"
+            "no overlay state on macOS"
         );
     }
 

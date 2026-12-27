@@ -80,7 +80,7 @@ transition was added on 2026-08-18 and is not part of the original workflow, so 
   (matches the existing history).
 - Jira comments only on status change / block / rejection, ≤5 lines, prefixed
   `(Auth by Claude - <Agent Name>)`. Technical detail goes on the GitHub PR, not Jira.
-- QA on this project is **manual desktop validation** (Windows CfAPI / macOS Finder Sync),
+- QA on this project is **manual desktop validation** (Windows CfAPI / macOS File Provider),
   not Chrome — the `qa-engineer` browser flow does not apply.
 
 ## Language

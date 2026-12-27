@@ -2,8 +2,8 @@
  * Renders a macOS entitlements template into a gitignored file (DBSYNC-97).
  *
  * The App Group id is `<TEAM_ID>.com.dropboxsyncdesktop`. The team id comes only from the
- * `APPLE_TEAM_ID` environment variable (why it is never a literal: FinderSyncExtension/README.md,
- * App Group ADR). A template holds the `__APP_GROUP_ID__` token; this script substitutes it, or drops the whole
+ * `APPLE_TEAM_ID` environment variable (why it is never a literal:
+ * docs/adr/0005-macos-app-sandbox-app-group-and-signing.md). A template holds the `__APP_GROUP_ID__` token; this script substitutes it, or drops the whole
  * `application-groups` key when there is no team, so a build can never sign a bare or wrong group.
  *
  *   node render-entitlements.mjs [--require-group] <template> <output>
@@ -74,7 +74,6 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "
 /** The only directories this script may write to; all are gitignored. */
 const OUTPUT_DIRS = [
   join("apps", "desktop", "src-tauri", ".generated"),
-  join("apps", "desktop", "native", "macos", "FinderSyncExtension", "build"),
   join("apps", "desktop", "native", "macos", "FileProviderExtension", "build"),
 ];
 
@@ -146,7 +145,7 @@ function main() {
   }
   const target = resolveOutput(output);
   if (!isGeneratedPath(target)) {
-    console.error(`refusing to write ${output}: not inside the gitignored src-tauri/.generated/, FinderSyncExtension/build/ or FileProviderExtension/build/`);
+    console.error(`refusing to write ${output}: not inside the gitignored src-tauri/.generated/ or FileProviderExtension/build/`);
     process.exit(2);
   }
   let decision;
@@ -163,13 +162,13 @@ function main() {
   }
   if (reason === "no-team") {
     console.error("WARNING: APPLE_TEAM_ID is not set. Rendering entitlements WITHOUT an App Group.");
-    console.error("         The app cannot open its data directory and will fail at startup; the Finder");
-    console.error("         extension will show no badges. Export APPLE_TEAM_ID for a working build.");
+    console.error("         The app cannot open its data directory and will fail at startup, and the File");
+    console.error("         Provider extension cannot read it. Export APPLE_TEAM_ID for a working build.");
   } else if (reason === "ad-hoc") {
     console.error("WARNING: APPLE_SIGNING_IDENTITY is unset, empty or '-' (ad-hoc signing). Rendering entitlements");
     console.error("         WITHOUT an App Group even though APPLE_TEAM_ID is set: an ad-hoc signature must not");
-    console.error("         claim a team-prefixed group. The app will fail at startup and the Finder extension");
-    console.error("         will show no badges. Export APPLE_SIGNING_IDENTITY (a Developer ID) for a working build.");
+    console.error("         claim a team-prefixed group. The app will fail at startup and the File Provider");
+    console.error("         extension cannot read its data. Export APPLE_SIGNING_IDENTITY (a Developer ID) for a working build.");
   }
   const rendered = renderEntitlements(readFileSync(template, "utf8"), groupId);
   mkdirSync(dirname(target), { recursive: true });

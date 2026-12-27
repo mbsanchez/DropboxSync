@@ -1,9 +1,10 @@
-//! The App Group the host app shares with its Finder Sync extension (DBSYNC-97).
+//! The App Group the host app shares with its File Provider extension (DBSYNC-97).
 //!
-//! On macOS the whole data directory (`app.db`, logs, `overlay_state.json`) lives inside the group
-//! container, because that is the one place a sandboxed extension can read without a temporary
-//! exception. The group id is `<TEAM_ID>.com.dropboxsyncdesktop` (Team ID: see
-//! `FinderSyncExtension/README.md`, App Group ADR). It is baked in at compile time from
+//! On macOS the whole data directory (`app.db`, the logs and the File Provider exchange directory,
+//! `fp-exchange`) lives inside the group container, because that is the one place a sandboxed
+//! extension can read without a temporary exception. The group id is
+//! `<TEAM_ID>.com.dropboxsyncdesktop` (see
+//! `docs/adr/0005-macos-app-sandbox-app-group-and-signing.md`). It is baked in at compile time from
 //! `APPLE_TEAM_ID` (`build.rs` re-runs on a change) and mirrored into the entitlements by
 //! `scripts/render-entitlements.mjs`.
 

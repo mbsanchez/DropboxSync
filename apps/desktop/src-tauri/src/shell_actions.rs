@@ -1,5 +1,5 @@
 //! OS-agnostic shell action dispatcher (DBSYNC-51 foundation). Native shell
-//! surfaces (Windows context-menu verb, macOS Finder Sync menu, Linux) invoke
+//! surfaces (Windows context-menu verb, Linux) invoke
 //! the running app with `--action=<name> --path=<abs>`; this parses those args
 //! and routes them to the matching internal op. Fire-and-forget — the app
 //! performs the whole action. The transport is the tauri single-instance arg
@@ -7,8 +7,8 @@
 //! is needed.
 //!
 //! Status (the other half of the shell contract) is published separately as the
-//! versioned `overlay_state.json` file (see `overlay_state.rs`), read by the
-//! overlays (macOS/Linux) and the status column.
+//! versioned `overlay_state.json` file (see `overlay_state.rs`), meant for the
+//! Linux overlays and the status column. It is not written on macOS.
 
 use std::path::{Path, PathBuf};
 

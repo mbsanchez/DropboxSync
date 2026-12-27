@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
 	<!-- TEMPLATE. scripts/render-entitlements.mjs writes the real file to src-tauri/.generated/ (gitignored),
-	     substituting the team id from APPLE_TEAM_ID (Team ID: see FinderSyncExtension/README.md, App Group ADR).
-	     Only the shared App Group lives here: the Finder Sync extension reads the same container, and the
-	     File Provider extension (DBSYNC-95) will reuse it. No provisioning profile is involved. -->
+	     substituting the team id from APPLE_TEAM_ID (Team ID: see docs/adr/0005-macos-app-sandbox-app-group-and-signing.md).
+	     Only the shared App Group lives here: the File Provider extension (DBSYNC-95) reads the same
+	     container. No provisioning profile is involved. -->
 	<key>com.apple.security.application-groups</key>
 	<array>
 		<string>__APP_GROUP_ID__</string>

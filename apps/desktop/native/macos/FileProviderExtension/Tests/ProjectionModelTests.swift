@@ -1,7 +1,6 @@
 // Executable checks for ProjectionModel and ProjectionStore (DBSYNC-95 slice 2b). See
-// run-projection-tests.sh. There is no Swift test target in this project, so this follows
-// FinderSyncExtension/Tests/BadgeDiffTests.swift: it compiles the REAL sources and exits non-zero when a
-// check fails. `@main` because `swiftc` only allows top-level code in a file named `main.swift`.
+// run-projection-tests.sh. There is no Swift test target in this project, so the script
+// compiles the REAL sources with these checks, which exit non-zero when a check fails. `@main` because `swiftc` only allows top-level code in a file named `main.swift`.
 
 import Foundation
 import SQLite3
