@@ -49,10 +49,11 @@ extension ProjectionTests {
     }
 
     // Each check gets the exchange to itself (DBSYNC-126): one that fails must not fail the ones after it.
-    // A fake host belongs to the check that started it, and gives up its search once that check is over,
-    // so it cannot take the next check's request.
+    // A fake host belongs to the check that started it. Once that check is over it stops searching, and the
+    // check does not end until every fake host has returned, so none can reach into the next one.
     let generationLock = NSLock()
     var generation = 0
+    let hosts = DispatchGroup()
     func currentGeneration() -> Int {
         generationLock.lock()
         defer { generationLock.unlock() }
@@ -78,6 +79,7 @@ extension ProjectionTests {
             generationLock.lock()
             generation += 1
             generationLock.unlock()
+            expect(hosts.wait(timeout: .now() + 10) == .success, "every fake host returns before the next check")
         }
         let finished = DispatchSemaphore(value: 0)
         let box = NSLock()
@@ -93,16 +95,23 @@ extension ProjectionTests {
 
     /// Answers the first request that appears, as the host does: staged bytes first, then the result, unless
     /// the extension gave up on it meanwhile; the `.alive` mark goes last (`AnswerGuard::answer`). A host that
-    /// `publishes: false` never finishes, and leaves what it made for the next check's reset.
+    /// `publishes: false` never finishes, and leaves what it made for the next check's reset. `clearsAlive:
+    /// false` leaves the mark to the extension, for a check of the extension's own cleanup. The value returned
+    /// reads "given up on" once the host has found the extension's marker.
+    @discardableResult
     func answerNextRequest(
         with body: String,
         staged: Bool = false,
         publishes: Bool = true,
+        clearsAlive: Bool = true,
         inspect: @escaping (String) -> Void = { _ in },
         beforeResult: @escaping (String) -> Void = { _ in }
-    ) {
+    ) -> LockIsolated {
         let mine = currentGeneration()
+        let report = LockIsolated()
+        hosts.enter()
         DispatchQueue.global().async {
+            defer { hosts.leave() }
             for _ in 0..<2000 {
                 guard currentGeneration() == mine else { return }
                 if let name = requests().first(where: { $0.hasSuffix(".json") }) {
@@ -116,18 +125,20 @@ extension ProjectionTests {
                     try? FileManager.default.removeItem(at: paths.outgoing(id))
                     guard publishes else { return }
                     if (try? FileManager.default.removeItem(at: paths.cancelled(id))) != nil {
+                        report.set("given up on")
                         try? FileManager.default.removeItem(at: paths.staged(id))
                     } else {
                         let temp = paths.root.appendingPathComponent("results/.\(id).tmp")
                         try? Data(body.utf8).write(to: temp)
                         try? FileManager.default.moveItem(at: temp, to: paths.result(id))
                     }
-                    try? FileManager.default.removeItem(at: paths.alive(id))
+                    if clearsAlive { try? FileManager.default.removeItem(at: paths.alive(id)) }
                     return
                 }
                 usleep(1000)
             }
         }
+        return report
     }
 
     // A host that never ran, then one that has gone: answered at once, and nothing is queued.
@@ -159,6 +170,9 @@ extension ProjectionTests {
         answerNextRequest(with: body)
         let outcome = finish { client().fetch(itemId: 2, isCancelled: { false }, done: $0) }
         expect(outcome == expected, "\(body) answers \(expected.logLabel)")
+        let left = (try? FileManager.default.contentsOfDirectory(
+            atPath: paths.root.appendingPathComponent("results").path)) ?? []
+        expect(left.isEmpty, "\(body) leaves no result: \(left)")
     }
 
     // A file handed over.
@@ -204,8 +218,8 @@ extension ProjectionTests {
     // Cancelled with the bytes already there: they are not left in staging. The hook plays the host between the
     // extension's two reads, so the read that follows always finds the result after the cancel; a fake host on
     // its own thread lost that order under load (DBSYNC-126). The host has a window of its own: a cancel that
-    // lands between its marker check and its publish leaves the bytes to the sweep (`STALE_AFTER` in
-    // file_provider_exchange.rs). That is accepted, and not what this checks.
+    // lands between its marker check and its publish leaves the bytes, the result and the marker to the sweep
+    // (`STALE_AFTER` in file_provider_exchange.rs). That is accepted, and not what this checks.
     cancelled = false
     let cancelPublished = LockIsolated()
     let cancelClient = ExchangeClient(
@@ -245,34 +259,37 @@ extension ProjectionTests {
     expect(late == .retry, "a deadline after the host took the request answers retry")
     let marked = takenId.value.map { FileManager.default.fileExists(atPath: paths.cancelled($0).path) } ?? false
     expect(marked, "the host is told it was given up on")
-    if let id = takenId.value { try? FileManager.default.removeItem(at: paths.cancelled(id)) }
 
     // A write the host keeps touching outlives the deadline: a long upload is not given up on.
+    // The touches must last longer than the deadline, or the check passes without them; the time it took says
+    // they did. The host leaves the mark, so clearing it is the extension's doing.
     let slowId = LockIsolated()
     let slowGeneration = currentGeneration()
-    answerNextRequest(with: #"{"version":1,"outcome":"written","item_id":11}"#, beforeResult: { id in
-        slowId.set(id)
-        // A host given up on stops touching, so the mark is not made again after the extension removed it.
-        for _ in 0..<12 where !givenUp(id, since: slowGeneration) {
-            FileManager.default.createFile(atPath: paths.alive(id).path, contents: nil)
-            try? FileManager.default.setAttributes(
-                [.modificationDate: Date()], ofItemAtPath: paths.alive(id).path)
-            usleep(100_000)
-        }
-    })
-    let slow = finish { client(deadline: 2).fetch(itemId: 11, isCancelled: { false }, done: $0) }
+    let slowHost = answerNextRequest(
+        with: #"{"version":1,"outcome":"written","item_id":11}"#, clearsAlive: false,
+        beforeResult: { id in
+            slowId.set(id)
+            for _ in 0..<12 {
+                guard !givenUp(id, since: slowGeneration) else { break }
+                FileManager.default.createFile(atPath: paths.alive(id).path, contents: nil)
+                try? FileManager.default.setAttributes(
+                    [.modificationDate: Date()], ofItemAtPath: paths.alive(id).path)
+                usleep(100_000)
+            }
+        })
+    let slowStart = DispatchTime.now()
+    let slow = finish { client(deadline: 0.5).fetch(itemId: 11, isCancelled: { false }, done: $0) }
+    let slowTook = Double(DispatchTime.now().uptimeNanoseconds - slowStart.uptimeNanoseconds) / 1e9
     expect(slow == .written(itemId: 11), "a write still moving at the deadline gets its answer")
-    let slowMarked = slowId.value.map { FileManager.default.fileExists(atPath: paths.cancelled($0).path) } ?? true
-    expect(!slowMarked, "a write still moving is not given up on")
+    expect(slowTook > 0.5, "and it outlived the deadline: \(slowTook) s")
+    expect(slowHost.value == nil, "a write still moving is not given up on")
     let slowAlive = slowId.value.map { FileManager.default.fileExists(atPath: paths.alive($0).path) } ?? true
     expect(!slowAlive, "the answer clears the alive mark")
 
     // A sleep moves the wall clock past every mark's date while the extension's timer stands still. A mark an
     // hour in the past looks the same, so only its changes may count: the date is never read as a time.
-    let jumpedId = LockIsolated()
     let jumpedGeneration = currentGeneration()
-    answerNextRequest(with: #"{"version":1,"outcome":"written","item_id":13}"#, beforeResult: { id in
-        jumpedId.set(id)
+    let jumpedHost = answerNextRequest(with: #"{"version":1,"outcome":"written","item_id":13}"#, beforeResult: { id in
         let base = Date().addingTimeInterval(-3600)
         func date(_ path: String, _ tick: Int) {
             try? FileManager.default.setAttributes(
@@ -283,16 +300,18 @@ extension ProjectionTests {
         FileManager.default.createFile(atPath: first, contents: nil)
         date(first, 0)
         try? FileManager.default.moveItem(atPath: first, toPath: paths.alive(id).path)
-        for tick in 1...12 where !givenUp(id, since: jumpedGeneration) {
+        for tick in 1...12 {
+            guard !givenUp(id, since: jumpedGeneration) else { break }
             usleep(100_000)
             date(paths.alive(id).path, tick)
         }
     })
-    let jumped = finish { client(deadline: 2).fetch(itemId: 13, isCancelled: { false }, done: $0) }
+    let jumpedStart = DispatchTime.now()
+    let jumped = finish { client(deadline: 0.5).fetch(itemId: 13, isCancelled: { false }, done: $0) }
+    let jumpedTook = Double(DispatchTime.now().uptimeNanoseconds - jumpedStart.uptimeNanoseconds) / 1e9
     expect(jumped == .written(itemId: 13), "a mark that changes keeps a write alive whatever its date")
-    let jumpedMarked = jumpedId.value.map { FileManager.default.fileExists(atPath: paths.cancelled($0).path) } ?? true
-    expect(!jumpedMarked, "a write with an old but changing mark is not given up on")
-    if let id = jumpedId.value { try? FileManager.default.removeItem(at: paths.cancelled(id)) }
+    expect(jumpedTook > 0.5, "and it outlived the deadline: \(jumpedTook) s")
+    expect(jumpedHost.value == nil, "a write with an old but changing mark is not given up on")
 
     // A mark that is there and never changes is no sign of life: a hung host is still given up on.
     let frozenId = LockIsolated()
@@ -307,7 +326,6 @@ extension ProjectionTests {
     expect(frozenTook >= 0.3 && frozenTook < 3, "and at about the deadline: \(frozenTook) s")
     let frozenMarked = frozenId.value.map { FileManager.default.fileExists(atPath: paths.cancelled($0).path) } ?? false
     expect(frozenMarked, "a host with a frozen mark is told it was given up on")
-    if let id = frozenId.value { try? FileManager.default.removeItem(at: paths.cancelled(id)) }
 
     // A host that touches the mark until it publishes, then publishes and clears the mark between the
     // extension's two reads: the write landed, so it gets its answer. The touches restart the deadline on
@@ -340,11 +358,6 @@ extension ProjectionTests {
     expect(raced == .written(itemId: 12), "a result published between the reads is the answer")
     let racedMarked = raceId.value.map { FileManager.default.fileExists(atPath: paths.cancelled($0).path) } ?? true
     expect(!racedMarked, "a write that landed between the reads is not given up on")
-    if let id = raceId.value {
-        for leftover in [paths.result(id), paths.cancelled(id), paths.alive(id)] {
-            try? FileManager.default.removeItem(at: leftover)
-        }
-    }
 
     // The same order with the deadline already run out, which the check above no longer reaches: its touches
     // carry the deadline past the publishing poll. Here there is no mark to restart it.
@@ -362,11 +375,6 @@ extension ProjectionTests {
     answerNextRequest(with: "", publishes: false)
     let expired = finish { expiredClient.fetch(itemId: 15, isCancelled: { false }, done: $0) }
     expect(expired == .written(itemId: 15), "a result published between the reads beats an expired deadline")
-    if let id = expiredPublished.value {
-        for leftover in [paths.result(id), paths.cancelled(id)] {
-            try? FileManager.default.removeItem(at: leftover)
-        }
-    }
 
     // A request not yet taken leaves no marker.
     _ = finish { client(deadline: 0.05).fetch(itemId: 9, isCancelled: { false }, done: $0) }
