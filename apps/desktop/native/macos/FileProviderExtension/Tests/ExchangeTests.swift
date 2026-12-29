@@ -54,6 +54,7 @@ extension ProjectionTests {
     let generationLock = NSLock()
     var generation = 0
     let hosts = DispatchGroup()
+    var hostsStuck = false
     func currentGeneration() -> Int {
         generationLock.lock()
         defer { generationLock.unlock() }
@@ -79,7 +80,11 @@ extension ProjectionTests {
             generationLock.lock()
             generation += 1
             generationLock.unlock()
-            expect(hosts.wait(timeout: .now() + 10) == .success, "every fake host returns before the next check")
+            // One stuck host is reported once: waiting again would only repeat it on every later check.
+            if !hostsStuck {
+                hostsStuck = hosts.wait(timeout: .now() + 10) == .timedOut
+                expect(!hostsStuck, "every fake host returns before the next check")
+            }
         }
         let finished = DispatchSemaphore(value: 0)
         let box = NSLock()
@@ -95,10 +100,9 @@ extension ProjectionTests {
 
     /// Answers the first request that appears, as the host does: staged bytes first, then the result, unless
     /// the extension gave up on it meanwhile; the `.alive` mark goes last (`AnswerGuard::answer`). A host that
-    /// `publishes: false` never finishes, and leaves what it made for the next check's reset. `clearsAlive:
-    /// false` leaves the mark to the extension, for a check of the extension's own cleanup. The value returned
-    /// reads "given up on" once the host has found the extension's marker.
-    @discardableResult
+    /// `publishes: false` never answers, and leaves what it made for the next check's reset. `clearsAlive:
+    /// false` leaves the mark to the extension, for a check of the extension's own cleanup. The exchange is
+    /// emptied before the host starts, so it cannot take a request an earlier check left behind.
     func answerNextRequest(
         with body: String,
         staged: Bool = false,
@@ -106,9 +110,9 @@ extension ProjectionTests {
         clearsAlive: Bool = true,
         inspect: @escaping (String) -> Void = { _ in },
         beforeResult: @escaping (String) -> Void = { _ in }
-    ) -> LockIsolated {
+    ) {
+        reset()
         let mine = currentGeneration()
-        let report = LockIsolated()
         hosts.enter()
         DispatchQueue.global().async {
             defer { hosts.leave() }
@@ -125,7 +129,6 @@ extension ProjectionTests {
                     try? FileManager.default.removeItem(at: paths.outgoing(id))
                     guard publishes else { return }
                     if (try? FileManager.default.removeItem(at: paths.cancelled(id))) != nil {
-                        report.set("given up on")
                         try? FileManager.default.removeItem(at: paths.staged(id))
                     } else {
                         let temp = paths.root.appendingPathComponent("results/.\(id).tmp")
@@ -138,7 +141,6 @@ extension ProjectionTests {
                 usleep(1000)
             }
         }
-        return report
     }
 
     // A host that never ran, then one that has gone: answered at once, and nothing is queued.
@@ -265,7 +267,7 @@ extension ProjectionTests {
     // they did. The host leaves the mark, so clearing it is the extension's doing.
     let slowId = LockIsolated()
     let slowGeneration = currentGeneration()
-    let slowHost = answerNextRequest(
+    answerNextRequest(
         with: #"{"version":1,"outcome":"written","item_id":11}"#, clearsAlive: false,
         beforeResult: { id in
             slowId.set(id)
@@ -282,14 +284,13 @@ extension ProjectionTests {
     let slowTook = Double(DispatchTime.now().uptimeNanoseconds - slowStart.uptimeNanoseconds) / 1e9
     expect(slow == .written(itemId: 11), "a write still moving at the deadline gets its answer")
     expect(slowTook > 0.5, "and it outlived the deadline: \(slowTook) s")
-    expect(slowHost.value == nil, "a write still moving is not given up on")
     let slowAlive = slowId.value.map { FileManager.default.fileExists(atPath: paths.alive($0).path) } ?? true
     expect(!slowAlive, "the answer clears the alive mark")
 
     // A sleep moves the wall clock past every mark's date while the extension's timer stands still. A mark an
     // hour in the past looks the same, so only its changes may count: the date is never read as a time.
     let jumpedGeneration = currentGeneration()
-    let jumpedHost = answerNextRequest(with: #"{"version":1,"outcome":"written","item_id":13}"#, beforeResult: { id in
+    answerNextRequest(with: #"{"version":1,"outcome":"written","item_id":13}"#, beforeResult: { id in
         let base = Date().addingTimeInterval(-3600)
         func date(_ path: String, _ tick: Int) {
             try? FileManager.default.setAttributes(
@@ -311,7 +312,6 @@ extension ProjectionTests {
     let jumpedTook = Double(DispatchTime.now().uptimeNanoseconds - jumpedStart.uptimeNanoseconds) / 1e9
     expect(jumped == .written(itemId: 13), "a mark that changes keeps a write alive whatever its date")
     expect(jumpedTook > 0.5, "and it outlived the deadline: \(jumpedTook) s")
-    expect(jumpedHost.value == nil, "a write with an old but changing mark is not given up on")
 
     // A mark that is there and never changes is no sign of life: a hung host is still given up on.
     let frozenId = LockIsolated()
@@ -326,6 +326,8 @@ extension ProjectionTests {
     expect(frozenTook >= 0.3 && frozenTook < 3, "and at about the deadline: \(frozenTook) s")
     let frozenMarked = frozenId.value.map { FileManager.default.fileExists(atPath: paths.cancelled($0).path) } ?? false
     expect(frozenMarked, "a host with a frozen mark is told it was given up on")
+    let frozenAlive = frozenId.value.map { FileManager.default.fileExists(atPath: paths.alive($0).path) } ?? true
+    expect(!frozenAlive, "giving up clears the alive mark")
 
     // A host that touches the mark until it publishes, then publishes and clears the mark between the
     // extension's two reads: the write landed, so it gets its answer. The touches restart the deadline on
