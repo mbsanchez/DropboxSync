@@ -50,7 +50,8 @@ extension ProjectionTests {
 
     // Each check gets the exchange to itself (DBSYNC-126): one that fails must not fail the ones after it.
     // A fake host belongs to the check that started it. Once that check is over it stops searching, and the
-    // check does not end until every fake host has returned, so none can reach into the next one.
+    // check waits for every fake host to return, so none can reach into the next one. A host still stuck after
+    // 10 s is reported, and the checks after it stop waiting.
     let generationLock = NSLock()
     var generation = 0
     let hosts = DispatchGroup()
@@ -377,6 +378,31 @@ extension ProjectionTests {
     answerNextRequest(with: "", publishes: false)
     let expired = finish { expiredClient.fetch(itemId: 15, isCancelled: { false }, done: $0) }
     expect(expired == .written(itemId: 15), "a result published between the reads beats an expired deadline")
+
+    // The other side of that order: a touch that lands after a poll read the mark is too late for that poll.
+    // Reading the mark after the result would let it restart the deadline, undoing the read order the
+    // DBSYNC-125 fix relies on; the hook cannot sit between those two reads, so this checks it from here. The first call outlasts
+    // the deadline, so the poll gives up whatever the load. Polls run one after another: no lock.
+    var lateTouchCalls = 0
+    let lateTouchClient = ExchangeClient(
+        paths: paths, notification: "test.exchange", pollInterval: .milliseconds(5), deadline: 0.1,
+        betweenReads: { id in
+            lateTouchCalls += 1
+            if lateTouchCalls == 1 { usleep(150_000) }
+            if lateTouchCalls < 10 {
+                FileManager.default.createFile(atPath: paths.alive(id).path, contents: nil)
+                try? FileManager.default.setAttributes(
+                    [.modificationDate: Date().addingTimeInterval(TimeInterval(lateTouchCalls))],
+                    ofItemAtPath: paths.alive(id).path)
+                return
+            }
+            let temp = paths.root.appendingPathComponent("results/.\(id).tmp")
+            try? Data(#"{"version":1,"outcome":"written","item_id":16}"#.utf8).write(to: temp)
+            try? FileManager.default.moveItem(at: temp, to: paths.result(id))
+        })
+    let lateTouch = finish { lateTouchClient.fetch(itemId: 16, isCancelled: { false }, done: $0) }
+    expect(lateTouch == .retry, "a touch after the mark was read is too late for that poll")
+    expect(lateTouchCalls == 1, "and that poll gives up: \(lateTouchCalls) calls")
 
     // A request not yet taken leaves no marker.
     _ = finish { client(deadline: 0.05).fetch(itemId: 9, isCancelled: { false }, done: $0) }
