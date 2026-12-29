@@ -24,7 +24,8 @@ struct ExchangePaths {
     func cancelled(_ id: String) -> URL { root.appendingPathComponent("requests/\(id).cancelled") }
     func staged(_ id: String) -> URL { root.appendingPathComponent("staging/\(id).data") }
     func outgoing(_ id: String) -> URL { root.appendingPathComponent("staging/\(id).up") }
-    /// Touched by the host every minute while it works on a write: the deadline counts from the last touch.
+    /// Touched by the host every minute while it works on a write: each touch starts the deadline over (600 s of
+    /// awake time without a sign of life).
     func alive(_ id: String) -> URL { root.appendingPathComponent("staging/\(id).alive") }
     func result(_ id: String) -> URL { root.appendingPathComponent("results/\(id).json") }
 }
@@ -155,10 +156,11 @@ final class ExchangeClient {
     /// publish a result and clear the mark exactly there. Nothing else passes it.
     private let betweenReads: (String) -> Void
 
-    /// `deadline` exists for a host that holds the lock and never answers. It is longer than the host's own
-    /// bound on a download, and shorter than the host's sweep. While the host works on a write it touches
-    /// `staging/<id>.alive` every minute, and the deadline counts from the last touch, so a long upload is
-    /// not abandoned.
+    /// `deadline` exists for a host that holds the lock and never answers: 600 s of awake time without a sign
+    /// of life. It is longer than the host's own bound on a download (which also counts awake time). While
+    /// the host works on a write it touches `staging/<id>.alive` every minute, and each change of that mark
+    /// starts the deadline over, so a long upload is not abandoned. Time asleep does not count, and the mark's
+    /// date is never compared with the clock.
     init(
         paths: ExchangePaths,
         notification: String,
@@ -284,7 +286,7 @@ final class ExchangeClient {
                 return
             }
             notify_post(self.notification)
-            self.wait(id: id, giveUpAt: Date().addingTimeInterval(self.deadline), isCancelled, done)
+            self.wait(id: id, giveUpAt: .now() + self.deadline, lastMark: nil, isCancelled, done)
         }
     }
 
@@ -307,24 +309,28 @@ final class ExchangeClient {
         }
     }
 
-    /// `giveUpAt`, or `deadline` after the host last said it is still working on `id`, whichever is later.
-    private func extended(_ giveUpAt: Date, id: String) -> Date {
-        guard let touched = (try? FileManager.default.attributesOfItem(atPath: paths.alive(id).path))?[
-            .modificationDate] as? Date
-        else { return giveUpAt }
-        return max(giveUpAt, touched.addingTimeInterval(deadline))
-    }
-
     private func wait(
         id: String,
-        giveUpAt: Date,
+        giveUpAt: DispatchTime,
+        lastMark: Date?,
         _ isCancelled: @escaping () -> Bool,
         _ done: @escaping (ExchangeOutcome) -> Void
     ) {
-        // Read before the result, not after: the host removes `.alive` only once its result is visible,
-        // so a mark found missing here means a result the read below will see. The other order lets the
-        // host publish and clear the mark between the two, and a write that landed is answered as retry.
-        let until = extended(giveUpAt, id: id)
+        // Read before the result, not after: the host removes `.alive` only once its result is visible, so
+        // a mark that was there and freshly touched keeps the deadline far off while the read below looks for
+        // the result. The other order lets the host publish and clear the mark between the two once the
+        // deadline has run out, and a write that landed is answered as retry. A missing mark (a fetch, a
+        // write not yet touched) leaves the deadline where it was.
+        //
+        // The mark's date only tells one touch from the next. It is a wall-clock time, which jumps over a
+        // sleep, while `giveUpAt` runs on the clock of `asyncAfter`, which does not.
+        var giveUpAt = giveUpAt
+        var lastMark = lastMark
+        if let mark = (try? FileManager.default.attributesOfItem(atPath: paths.alive(id).path))?[
+            .modificationDate] as? Date, mark != lastMark {
+            giveUpAt = .now() + deadline
+            lastMark = mark
+        }
         betweenReads(id)
         if let data = try? Data(contentsOf: paths.result(id)) {
             try? FileManager.default.removeItem(at: paths.result(id))
@@ -346,7 +352,7 @@ final class ExchangeClient {
         } else if !hostIsRunning(lockPath: paths.lock) {
             early = .hostDown
         } else {
-            early = Date() >= until ? .retry : nil
+            early = DispatchTime.now() >= giveUpAt ? .retry : nil
         }
         if let early = early {
             try? FileManager.default.removeItem(at: paths.alive(id))
@@ -360,7 +366,7 @@ final class ExchangeClient {
             return
         }
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + pollInterval) {
-            self.wait(id: id, giveUpAt: giveUpAt, isCancelled, done)
+            self.wait(id: id, giveUpAt: giveUpAt, lastMark: lastMark, isCancelled, done)
         }
     }
 }

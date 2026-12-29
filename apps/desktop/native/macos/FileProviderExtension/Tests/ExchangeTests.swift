@@ -211,11 +211,51 @@ extension ProjectionTests {
     let slowAlive = slowId.value.map { FileManager.default.fileExists(atPath: paths.alive($0).path) } ?? true
     expect(!slowAlive, "the answer clears the alive mark")
 
-    // The host publishes and clears the mark between the extension's two reads, past the deadline: the
-    // write landed, so it gets its answer. Read in the other order, the mark is gone, the deadline has
-    // passed, and the write is answered retry.
-    // `giveUpAt` is set just before the first poll, so a deadline after the first poll is past it. Polls
-    // run one after another, so `firstPoll` needs no lock.
+    // A sleep moves the wall clock past every mark's date while the extension's timer stands still. A mark an
+    // hour in the past looks the same, so only its changes may count: the date is never read as a time.
+    let jumpedId = LockIsolated()
+    answerNextRequest(with: #"{"version":1,"outcome":"written","item_id":13}"#, beforeResult: { id in
+        jumpedId.set(id)
+        let base = Date().addingTimeInterval(-3600)
+        func date(_ path: String, _ tick: Int) {
+            try? FileManager.default.setAttributes(
+                [.modificationDate: base.addingTimeInterval(TimeInterval(tick))], ofItemAtPath: path)
+        }
+        // Dated before it takes the name, so no poll sees it with the date of its creation.
+        let first = paths.root.appendingPathComponent("staging/.\(id).alive").path
+        FileManager.default.createFile(atPath: first, contents: nil)
+        date(first, 0)
+        try? FileManager.default.moveItem(atPath: first, toPath: paths.alive(id).path)
+        for tick in 1...12 {
+            usleep(100_000)
+            date(paths.alive(id).path, tick)
+        }
+    })
+    let jumped = finish { client(deadline: 0.5).fetch(itemId: 13, isCancelled: { false }, done: $0) }
+    expect(jumped == .written(itemId: 13), "a mark that changes keeps a write alive whatever its date")
+    let jumpedMarked = jumpedId.value.map { FileManager.default.fileExists(atPath: paths.cancelled($0).path) } ?? true
+    expect(!jumpedMarked, "a write with an old but changing mark is not given up on")
+    if let id = jumpedId.value { try? FileManager.default.removeItem(at: paths.cancelled(id)) }
+
+    // A mark that is there and never changes is no sign of life: a hung host is still given up on.
+    let frozenId = LockIsolated()
+    answerNextRequest(with: "", publishes: false, beforeResult: { id in
+        frozenId.set(id)
+        FileManager.default.createFile(atPath: paths.alive(id).path, contents: nil)
+    })
+    let frozenStart = DispatchTime.now()
+    let frozen = finish { client(deadline: 0.3).fetch(itemId: 14, isCancelled: { false }, done: $0) }
+    let frozenTook = Double(DispatchTime.now().uptimeNanoseconds - frozenStart.uptimeNanoseconds) / 1e9
+    expect(frozen == .retry, "a mark that never changes answers retry")
+    expect(frozenTook >= 0.3 && frozenTook < 3, "and at about the deadline: \(frozenTook) s")
+    let frozenMarked = frozenId.value.map { FileManager.default.fileExists(atPath: paths.cancelled($0).path) } ?? false
+    expect(frozenMarked, "a host with a frozen mark is told it was given up on")
+    if let id = frozenId.value { try? FileManager.default.removeItem(at: paths.cancelled(id)) }
+
+    // A host that touches the mark until it publishes, then publishes and clears the mark between the
+    // extension's two reads: the write landed, so it gets its answer. The touches restart the deadline on
+    // every poll, so this does not guard the read order; the expired-deadline check below does (DBSYNC-125).
+    // Polls run one after another, so `firstPoll` needs no lock.
     var firstPoll: Date?
     let racePublished = LockIsolated()
     let betweenClient = ExchangeClient(
@@ -239,12 +279,34 @@ extension ProjectionTests {
     let raceId = LockIsolated()
     answerNextRequest(with: "", publishes: false, beforeResult: { raceId.set($0) })
     let raced = finish { betweenClient.fetch(itemId: 12, isCancelled: { false }, done: $0) }
-    expect(racePublished.value != nil, "the hook published once the deadline had passed")
+    expect(racePublished.value != nil, "the hook published after touching the mark")
     expect(raced == .written(itemId: 12), "a result published between the reads is the answer")
     let racedMarked = raceId.value.map { FileManager.default.fileExists(atPath: paths.cancelled($0).path) } ?? true
     expect(!racedMarked, "a write that landed between the reads is not given up on")
     if let id = raceId.value {
         for leftover in [paths.result(id), paths.cancelled(id), paths.alive(id)] {
+            try? FileManager.default.removeItem(at: leftover)
+        }
+    }
+
+    // The same order with the deadline already run out, which the check above no longer reaches: its touches
+    // carry the deadline past the publishing poll. Here there is no mark to restart it.
+    let expiredPublished = LockIsolated()
+    let expiredClient = ExchangeClient(
+        paths: paths, notification: "test.exchange", pollInterval: .milliseconds(5), deadline: 0.1,
+        betweenReads: { id in
+            guard expiredPublished.value == nil else { return }
+            expiredPublished.set(id)
+            usleep(150_000)
+            let temp = paths.root.appendingPathComponent("results/.\(id).tmp")
+            try? Data(#"{"version":1,"outcome":"written","item_id":15}"#.utf8).write(to: temp)
+            try? FileManager.default.moveItem(at: temp, to: paths.result(id))
+        })
+    answerNextRequest(with: "", publishes: false)
+    let expired = finish { expiredClient.fetch(itemId: 15, isCancelled: { false }, done: $0) }
+    expect(expired == .written(itemId: 15), "a result published between the reads beats an expired deadline")
+    if let id = expiredPublished.value {
+        for leftover in [paths.result(id), paths.cancelled(id)] {
             try? FileManager.default.removeItem(at: leftover)
         }
     }

@@ -22,11 +22,12 @@
 //! (`NSFileProviderReplicatedExtension.h`, *File ownership*), which leaves the sweep with what a crash
 //! or a cancelled request left behind.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -49,7 +50,9 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// What the sweep leaves alone. Longer than a download can take (bounded by a 300 s timeout). An upload
 /// can take longer: its `.alive` is touched every minute, so the sweep leaves that, and it leaves the
 /// write's `.up` too while that `.alive` exists, however old the copy is. A `.alive` nobody touches
-/// goes once it is this old, and its `.up` on the same pass or the next.
+/// goes once it is this old, and its `.up` on the same pass or the next. None of this applies to a
+/// [`LiveWrite`]'s files: the sweep leaves those at any age, since after a sleep they can look this old
+/// before the next touch.
 const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 /// How long after an `Offline` or `Auth` answer the host lifts the system's throttling, so the system
 /// asks again. Still offline, it gets the same answer and this comes round again.
@@ -191,6 +194,24 @@ struct ResultFile<'a> {
 /// The directories of one exchange.
 struct Exchange {
     root: PathBuf,
+    /// The ids of the writes a [`LiveWrite`] holds.
+    live: Mutex<HashSet<String>>,
+}
+
+/// A write in progress: it keeps its `.alive` mark fresh, and the sweep leaves its files. Dropping it
+/// ends both.
+struct LiveWrite<'a> {
+    exchange: &'a Exchange,
+    id: String,
+    keep_alive: Option<KeepAlive>,
+}
+
+impl Drop for LiveWrite<'_> {
+    fn drop(&mut self) {
+        // The thread is joined first, so no touch lands once the sweep may take the files.
+        self.keep_alive.take();
+        self.exchange.live().remove(&self.id);
+    }
 }
 
 /// A request id is the file's own stem, and it is joined into paths, so only a UUID is accepted.
@@ -206,6 +227,7 @@ impl Exchange {
     fn open(data_dir: &Path) -> AppResult<Self> {
         let exchange = Self {
             root: data_dir.join(EXCHANGE_DIR),
+            live: Mutex::default(),
         };
         fs::create_dir_all(exchange.requests())?;
         fs::create_dir_all(exchange.staging())?;
@@ -235,10 +257,24 @@ impl Exchange {
     }
 
     /// Touched by a write's [`KeepAlive`] while the host works on it, so a long upload is not taken for a
-    /// host that never answers: the extension's 600 s count from the last touch, not from the request.
-    /// `Exchange.swift` must agree on the name.
+    /// host that never answers: the extension's 600 s are awake time without a sign of life (a change of
+    /// the mark). `Exchange.swift` must agree on the name.
     fn alive(&self, id: &str) -> PathBuf {
         self.staging().join(format!("{id}.alive"))
+    }
+
+    fn live(&self) -> MutexGuard<'_, HashSet<String>> {
+        // A set of ids stays consistent even if a holder panicked.
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn keep_alive(&self, id: &str) -> LiveWrite<'_> {
+        self.live().insert(id.to_string());
+        LiveWrite {
+            exchange: self,
+            id: id.to_string(),
+            keep_alive: Some(KeepAlive::every(self.alive(id), KEEP_ALIVE_EVERY)),
+        }
     }
 
     /// Takes the host's lock, waiting out an extension that is testing it at this moment. The handle
@@ -326,7 +362,8 @@ impl Exchange {
 
     /// Removes whatever is older than [`STALE_AFTER`]: results and staged files nobody collected, and
     /// requests that were written and never renamed. A write's `.up` stays while its `.alive` does: the
-    /// write may still reopen it (a conflicted copy is uploaded from it).
+    /// write may still reopen it (a conflicted copy is uploaded from it). Nothing of a [`LiveWrite`] is
+    /// removed, whatever its age says.
     fn sweep(&self, now: SystemTime) -> usize {
         let mut removed = 0;
         for dir in [self.requests(), self.staging(), self.results()] {
@@ -335,8 +372,13 @@ impl Exchange {
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                let in_use = path.extension().is_some_and(|e| e == "up")
-                    && path.with_extension("alive").exists();
+                let live = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|id| self.live().contains(id));
+                let in_use = live
+                    || path.extension().is_some_and(|e| e == "up")
+                        && path.with_extension("alive").exists();
                 if in_use {
                     continue;
                 }
@@ -871,8 +913,8 @@ fn handle(state: &AppState, exchange: &Exchange, id: &str, request: &Request) {
     // A write can spend longer than the extension's deadline between two of those checks (an append's
     // retries, the lane, a conflicted copy's own upload), so it says it is alive on a timer instead.
     // Declared after the guard, so it stops before the guard answers and clears the mark.
-    let keep_alive = matches!(request.op, Op::Create | Op::Modify | Op::Delete)
-        .then(|| KeepAlive::start(exchange.alive(id)));
+    let keep_alive =
+        matches!(request.op, Op::Create | Op::Modify | Op::Delete).then(|| exchange.keep_alive(id));
     let outcome = match request.op {
         // Dropbox is not in Finder: the user left. A write would land in whatever account the host
         // holds by then; the system asks again, and leaving removes the domain.
@@ -967,7 +1009,8 @@ fn handle(state: &AppState, exchange: &Exchange, id: &str, request: &Request) {
     guard.answer(&outcome);
 }
 
-/// How often a write in progress refreshes its `.alive` mark: well inside the extension's 600 s.
+/// How often a write in progress refreshes its `.alive` mark: well inside the extension's 600 s of
+/// awake time without a sign of life (a change of the mark).
 const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(60);
 
 /// Touches a write's `.alive` mark now and every [`KEEP_ALIVE_EVERY`] until dropped. The drop waits for
@@ -978,10 +1021,6 @@ struct KeepAlive {
 }
 
 impl KeepAlive {
-    fn start(mark: PathBuf) -> Self {
-        Self::every(mark, KEEP_ALIVE_EVERY)
-    }
-
     fn every(mark: PathBuf, period: Duration) -> Self {
         let (stop, stopped) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
@@ -1874,6 +1913,30 @@ mod tests {
         w.exchange.sweep(much_later);
         assert!(!alive.exists(), "the mark goes when stale");
         assert!(!up.exists(), "and the bytes with it");
+    }
+
+    /// After a sleep, a sweep can run before the keep-alive's next touch, so a write that is still
+    /// running looks stale by the wall clock. Its files stay while its guard lives (DBSYNC-125).
+    ///
+    /// Proof this test can fail: a sweep that goes by age alone fails the first assertion; a guard that
+    /// leaves the id registered fails the last.
+    #[test]
+    fn the_sweep_leaves_the_files_of_a_live_write_however_old() {
+        let w = world(b"hello");
+        let up = w.exchange.outgoing(ID);
+        let alive = w.exchange.alive(ID);
+        fs::write(&up, b"x").unwrap();
+        fs::write(&alive, b"").unwrap();
+        let keep_alive = w.exchange.keep_alive(ID);
+        let after_sleep = SystemTime::now() + 2 * STALE_AFTER;
+
+        assert_eq!(w.exchange.sweep(after_sleep), 0);
+        assert!(up.exists() && alive.exists());
+
+        drop(keep_alive);
+        w.exchange.sweep(after_sleep);
+        w.exchange.sweep(after_sleep);
+        assert!(!alive.exists() && !up.exists());
     }
 
     /// The extension relies on this: while a host holds the lock a shared attempt fails, and once the
