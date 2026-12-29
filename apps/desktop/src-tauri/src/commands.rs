@@ -281,11 +281,7 @@ pub(crate) fn compute_startup_requirements(
     state: &AppState,
 ) -> AppResult<StartupRequirementsResponse> {
     let (sync_folder_ok, sync_folder, file_provider) = where_files_live(state)?;
-    let finder_extension = if file_provider {
-        file_provider_finder_state()
-    } else {
-        crate::finder_extension::finder_extension_state()
-    };
+    let finder_extension = file_provider_finder_state(file_provider);
 
     // In-memory session (e.g. just completed OAuth): trust it for onboarding without a network probe.
     // Keychain reads can lag on some platforms; do not require `has_stored_credentials` here.
@@ -340,14 +336,25 @@ fn where_files_live(state: &AppState) -> AppResult<(bool, Option<String>, bool)>
     Ok((ok, sync_folder, false))
 }
 
-/// The Finder Sync extension does not monitor anything beside File Provider (ADR-0003), so whether it
-/// is enabled says nothing; only a translocated app, which breaks File Provider too, is worth a word.
-fn file_provider_finder_state() -> crate::finder_extension::FinderExtensionState {
+/// Reads where the app is running from and picks what to tell the UI about Finder integration.
+fn file_provider_finder_state(
+    file_provider: bool,
+) -> crate::finder_extension::FinderExtensionState {
+    let exe_path = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    finder_state(file_provider, &exe_path)
+}
+
+/// Beside File Provider only a translocated app is worth a word: it runs from a temporary copy, and the
+/// File Provider README says the extension is not found from there (not verified on a live run here).
+/// With the sync-folder pipeline there is nothing to say.
+fn finder_state(
+    file_provider: bool,
+    exe_path: &str,
+) -> crate::finder_extension::FinderExtensionState {
     use crate::finder_extension::{is_translocated_path, FinderExtensionState};
-    let translocated = std::env::current_exe()
-        .map(|p| is_translocated_path(&p.display().to_string()))
-        .unwrap_or(false);
-    if translocated {
+    if file_provider && is_translocated_path(exe_path) {
         FinderExtensionState::Translocated
     } else {
         FinderExtensionState::NotApplicable
@@ -1084,5 +1091,39 @@ mod tests {
         let before = off_db.projection_state().expect("state");
         save(&off_app);
         assert_eq!(off_db.projection_state().expect("state"), before);
+    }
+}
+
+#[cfg(test)]
+mod finder_state_tests {
+    use super::finder_state;
+    use crate::finder_extension::FinderExtensionState;
+
+    const TRANSLOCATED: &str =
+        "/private/var/folders/x/T/AppTranslocation/1/d/DropboxSyncDesktop.app/Contents/MacOS/app";
+    const INSTALLED: &str = "/Applications/DropboxSyncDesktop.app/Contents/MacOS/app";
+
+    #[test]
+    fn file_provider_from_a_translocated_path_says_translocated() {
+        assert_eq!(
+            finder_state(true, TRANSLOCATED),
+            FinderExtensionState::Translocated
+        );
+    }
+
+    #[test]
+    fn file_provider_from_an_installed_path_says_nothing() {
+        assert_eq!(
+            finder_state(true, INSTALLED),
+            FinderExtensionState::NotApplicable
+        );
+    }
+
+    #[test]
+    fn the_sync_folder_pipeline_says_nothing_even_when_translocated() {
+        assert_eq!(
+            finder_state(false, TRANSLOCATED),
+            FinderExtensionState::NotApplicable
+        );
     }
 }

@@ -51,7 +51,8 @@ SIGN_ARGS=(CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO)
 # exported CODE_SIGN_ENTITLEMENTS was silently ignored.
 #
 # The committed file is a TEMPLATE (DBSYNC-97): it carries an App Group token, and the renderer substitutes the
-# team from APPLE_TEAM_ID into build/ (gitignored). Team ID: see FinderSyncExtension/README.md (App Group ADR).
+# team from APPLE_TEAM_ID into build/ (gitignored). Team ID: see
+# docs/adr/0005-macos-app-sandbox-app-group-and-signing.md.
 # With no team, or with an ad-hoc/unset APPLE_SIGNING_IDENTITY (the same rule the host uses, so the two agree),
 # it omits the group key and warns on stderr, so a build never gets a bare or wrong group. The group id is
 # captured from its stdout and handed to Info.plist as DBSyncAppGroupID, which is how the Swift side learns it.
@@ -129,18 +130,18 @@ echo "Built: $OUT"
 # Guard the coupling between FileProviderExtension.swift's @objc(...) name and the plist's principal class.
 # Nothing else catches a drift: removing the @objc attribute changes the emitted ObjC symbol to the
 # Swift-mangled form and the plist silently stops resolving, with no build error and no test failure.
-# Copied from the Finder Sync script (DBSYNC-95): scripts/appex-scripts.test.mjs keeps the signing flags aligned.
+# scripts/appex-scripts.test.mjs fails if this script loses one of its signing flags or this guard.
 if [[ -d "$OUT" ]]; then
   DECLARED=$(/usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPrincipalClass" "$OUT/Contents/Info.plist" 2>/dev/null || true)
-  # Unlike the Finder Sync script this binary exports helper ObjC classes too (the item and enumerator), so the
-  # declared class must be among the exported ones rather than the first.
+  # This binary exports helper ObjC classes too (the item and enumerator), so the declared class must be among
+  # the exported ones rather than the first.
   # `nm -U` lists DEFINED symbols only: plain `nm -a` also lists undefined imports, so an imported framework class
   # such as NSObject would satisfy the check. No `-g`: the compiler emits the app's own ObjC classes as local
   # symbols, which `nm -gU` leaves out, so it would reject the real principal class too.
   EMITTED=$(nm -U "$OUT/Contents/MacOS/${SCHEME}" 2>/dev/null | sed -n 's/.*_OBJC_CLASS_\$_//p')
   if [[ -z "$DECLARED" ]] || ! printf '%s\n' "$EMITTED" | grep -qxF "$DECLARED"; then
     echo "ERROR: NSExtensionPrincipalClass '${DECLARED}' does not match the ObjC class the binary exports ('$(printf '%s' "$EMITTED" | tr '\n' ' ')')." >&2
-    echo "       NSClassFromString would return nil and the extension could never load. See DBSYNC-76 (same failure mode, Finder Sync)." >&2
+    echo "       NSClassFromString would return nil and the extension could never load. See DBSYNC-76 (same failure mode)." >&2
     exit 1
   fi
   echo "Principal class OK: ${DECLARED}"

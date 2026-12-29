@@ -126,9 +126,9 @@ pub struct Db {
     /// Recorded so that writers of sibling files do not have to reach for the global
     /// [`app_data_dir`]. `overlay_state.json` did exactly that, which meant `cargo test` —
     /// whose `AppState` is built against a `tempdir()` — overwrote the **running user's**
-    /// real overlay file with a sync folder that the test then deleted. The Finder Sync
-    /// extension reads that file every two seconds, so the user's badges stopped rendering
-    /// until it was repaired by hand.
+    /// real overlay file with a sync folder that the test then deleted. Until DBSYNC-123 the
+    /// Finder Sync extension read that file every two seconds, so the user's badges stopped
+    /// rendering until it was repaired by hand.
     ///
     /// `new_at`'s own doc already promised that "running `cargo test` never touches a
     /// user's real DB". This extends the same promise to everything written beside it.
@@ -3361,7 +3361,7 @@ fn current_data_dir_os() -> DataDirOs {
 /// - Windows: `%LOCALAPPDATA%\DropboxSyncDesktop`
 /// - macOS: `<App Group container>/Library/Application Support/DropboxSyncDesktop` (DBSYNC-97). The
 ///   container base is injected; `None` is an error, never a fall back to `~/Library`, because the
-///   sandboxed Finder Sync extension could not read a database kept there.
+///   sandboxed File Provider extension could not read a database kept there.
 /// - Linux/other Unix: `$XDG_DATA_HOME/DropboxSyncDesktop`, else `~/.local/share/DropboxSyncDesktop`
 fn data_dir_for(
     os: DataDirOs,

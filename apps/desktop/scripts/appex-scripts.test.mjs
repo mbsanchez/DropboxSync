@@ -1,8 +1,7 @@
 /**
- * Keeps the two appex build scripts aligned on the flags that decide whether Apple accepts the result
- * (DBSYNC-95). Tauri does not re-sign an appex copied through `bundle.macOS.files`, so each script's
- * signature is final and any drift reaches notarization unchanged. `FileProviderExtension/build-appex.sh`
- * was copied from `FinderSyncExtension/build-appex.sh`; this test fails if one is edited without the other.
+ * Checks `FileProviderExtension/build-appex.sh` for the flags that decide whether Apple accepts the result
+ * (DBSYNC-95). Tauri does not re-sign an appex copied through `bundle.macOS.files`, so the script's
+ * signature is final and anything it drops reaches notarization unchanged.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -11,10 +10,6 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 const macos = join(dirname(fileURLToPath(import.meta.url)), "..", "native", "macos");
-const SCRIPTS = {
-  "Finder Sync": join(macos, "FinderSyncExtension", "build-appex.sh"),
-  "File Provider": join(macos, "FileProviderExtension", "build-appex.sh"),
-};
 
 /** Each entry is a line the script must contain, as a regular expression (comments do not count). */
 const REQUIRED = {
@@ -28,26 +23,19 @@ const REQUIRED = {
   "principal class guard": /does not match the ObjC class the binary exports/,
 };
 
-const read = (name) => readFileSync(SCRIPTS[name], "utf8");
+const script = () => readFileSync(join(macos, "FileProviderExtension", "build-appex.sh"), "utf8");
 
-for (const name of Object.keys(SCRIPTS)) {
-  for (const [what, pattern] of Object.entries(REQUIRED)) {
-    test(`${name} build script keeps: ${what}`, () => {
-      assert.match(read(name), pattern);
-    });
-  }
+for (const [what, pattern] of Object.entries(REQUIRED)) {
+  test(`File Provider build script keeps: ${what}`, () => {
+    assert.match(script(), pattern);
+  });
 }
 
-test("the two scripts call the same renderer with the same arguments shape", () => {
-  const call = /scripts\/render-entitlements\.mjs" \\\n\s*"\$\{RENDER_ARGS\[@\]\+"\$\{RENDER_ARGS\[@\]\}"\}" "\$\{ROOT\}\/\w+\.entitlements" "\$RENDERED"\)"/;
-  for (const name of Object.keys(SCRIPTS)) assert.match(read(name), call, name);
-});
-
-test("each script signs only its own entitlements template", () => {
-  assert.match(read("Finder Sync"), /DropboxSyncFinderSync\.entitlements/);
-  assert.doesNotMatch(read("Finder Sync"), /DropboxSyncFileProvider/);
-  assert.match(read("File Provider"), /DropboxSyncFileProvider\.entitlements/);
-  assert.doesNotMatch(read("File Provider"), /DropboxSyncFinderSync/);
+test("the script renders its own entitlements template through the shared renderer", () => {
+  assert.match(
+    script(),
+    /scripts\/render-entitlements\.mjs" \\\n\s*"\$\{RENDER_ARGS\[@\]\+"\$\{RENDER_ARGS\[@\]\}"\}" "\$\{ROOT\}\/DropboxSyncFileProvider\.entitlements" "\$RENDERED"\)"/,
+  );
 });
 
 test("the File Provider appex has no network entitlement and the group token", () => {
@@ -70,9 +58,9 @@ test("the File Provider principal-class guard reads defined symbols only", () =>
   // `nm -a` also lists undefined imports, so an imported class such as NSObject would satisfy the guard.
   // `-g` is deliberately absent: the app's own ObjC classes are local symbols, so `nm -gU` would reject the
   // real principal class (checked against the built appex).
-  const script = read("File Provider");
-  assert.match(script, /EMITTED=\$\(nm -U "\$OUT\/Contents\/MacOS\/\$\{SCHEME\}"/);
-  assert.doesNotMatch(script, /EMITTED=\$\(nm -\w*a/);
+  const text = script();
+  assert.match(text, /EMITTED=\$\(nm -U "\$OUT\/Contents\/MacOS\/\$\{SCHEME\}"/);
+  assert.doesNotMatch(text, /EMITTED=\$\(nm -\w*a/);
 });
 
 test("the File Provider target builds with the hardened runtime in every configuration", () => {

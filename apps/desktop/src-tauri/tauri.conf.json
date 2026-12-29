@@ -1,8 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  // macOS: the Finder Sync and File Provider extensions are bundled via bundle.macOS.files; build them with
-  // `npm run build:finder-sync` and `npm run build:file-provider` (both run automatically on macOS from
-  // beforeBuildCommand).
+  // macOS: the File Provider extension is bundled via bundle.macOS.files; build it with
+  // `npm run build:file-provider` (run automatically on macOS from beforeBuildCommand).
   //
   // Signing is ENV-DRIVEN. APPLE_SIGNING_IDENTITY WINS over the value below — tauri-cli reads the env var
   // first and falls back to this key only when it is unset (interface/rust.rs, verified in 2.10.1). So
@@ -16,7 +15,7 @@
   // no identity exported — CI, and ordinary local builds. Deleting it does NOT make them "unsigned but
   // otherwise fine": tauri-bundler skips its whole signing block when no identity resolves, so the .app
   // would come out with no signature and no CodeResources seal over Contents/PlugIns/*.appex at all. An
-  // unsealed host bundle is a plausible reason for Finder to refuse to load the extension.
+  // unsealed host bundle is a plausible reason for Finder to refuse to load an extension.
   //
   // Never hardcode a real identity here. This machine also holds Developer ID identities owned by other
   // organisations, and a committed value would make one of them selectable by accident.
@@ -65,7 +64,6 @@
       "signingIdentity": "-",
       "entitlements": ".generated/host.entitlements",
       "files": {
-        "PlugIns/DropboxSyncFinderSync.appex": "../native/macos/FinderSyncExtension/build/DropboxSyncFinderSync.appex",
         "PlugIns/DropboxSyncFileProvider.appex": "../native/macos/FileProviderExtension/build/DropboxSyncFileProvider.appex"
       }
     },

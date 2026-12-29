@@ -7,7 +7,7 @@
 	<true/>
 	<!-- No network entitlement, on purpose: the host app is the only Dropbox client (ADR-0004). -->
 	<!-- TEMPLATE. scripts/render-entitlements.mjs renders it to build/ (gitignored), substituting the team id
-	     from APPLE_TEAM_ID (Team ID: see FinderSyncExtension/README.md, App Group ADR). The group is how this
+	     from APPLE_TEAM_ID (Team ID: see docs/adr/0005-macos-app-sandbox-app-group-and-signing.md). The group is how this
 	     sandboxed extension will reach the host's database. Team-prefixed, so it needs no provisioning profile. -->
 	<key>com.apple.security.application-groups</key>
 	<array>

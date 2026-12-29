@@ -532,8 +532,6 @@ pub fn run() {
             commands::complete_oauth_flow,
             commands::cancel_oauth_flow,
             commands::get_startup_requirements,
-            finder_extension::open_finder_extension_settings,
-            finder_extension::restart_finder,
             commands::pick_sync_folder_dialog,
             commands::start_file_provider,
             commands::start_background_scheduler,

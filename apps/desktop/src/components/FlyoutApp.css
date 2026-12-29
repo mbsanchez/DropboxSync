@@ -162,8 +162,7 @@ html, body, #root {
   font-size: 12px;
 }
 
-/* DBSYNC-86: the Finder extension is switched off, so no badges can appear. Warning palette
-   rather than error — nothing is broken or at risk, a feature is simply off. `.flyout-banner`
+/* DBSYNC-88: the app is running translocated (the Finder integration banner). `.flyout-banner`
    centres a single row, so the stacked text needs flex-start like the mass-delete banner. */
 .finder-extension-banner {
   align-items: flex-start;

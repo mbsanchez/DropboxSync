@@ -75,7 +75,7 @@ jobs:
       # downloads the app. Making it a secret cost real evidence: GitHub masked it in
       # the log, so the host-vs-appex comparison below printed `TeamIdentifier=***`
       # twice and nobody could confirm by eye that the two matched. Why the tree holds no literal
-      # team id: see apps/desktop/native/macos/FinderSyncExtension/README.md (App Group ADR).
+      # team id: see docs/adr/0005-macos-app-sandbox-app-group-and-signing.md.
       APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
 
     steps:
@@ -102,8 +102,8 @@ jobs:
         run: npm ci
 
       - name: Require a valid team id before spending a build on it
-        # DBSYNC-97: without a team the build carries no App Group, and the app and its Finder
-        # extension would silently stop sharing state. Fail before building, not after notarizing.
+        # DBSYNC-97: without a team the build carries no App Group, and the app and its File
+        # Provider extension would have no shared container. Fail before building, not after notarizing.
         # The value is trimmed and must be a 10-character Apple team id; the tools downstream trim
         # it too, so a stray space would otherwise pass here and fail only at the entitlement check.
         run: |
@@ -180,20 +180,11 @@ jobs:
           GROUP_PLISTS=("$GROUP_DIR/host.plist")
           codesign -d --entitlements - --xml "$APP" > "$GROUP_DIR/host.plist"
 
+          # DBSYNC-95, DBSYNC-123: the bundle ships exactly one appex. The script refuses a missing File Provider
+          # appex and anything else in Contents/PlugIns. A bundle that fails this must never be notarized.
+          bash apps/desktop/scripts/check-bundle-appexes.sh "$APP"
           shopt -s nullglob
           APPEXES=("$APP"/Contents/PlugIns/*.appex)
-          if [ ${#APPEXES[@]} -eq 0 ]; then
-            echo "::error::no appex found under $APP/Contents/PlugIns"
-            exit 1
-          fi
-          # DBSYNC-95: the glob above would still pass if one of the two appexes silently went missing, so
-          # name both. A bundle without the File Provider appex must never reach notarization.
-          for REQUIRED in DropboxSyncFinderSync.appex DropboxSyncFileProvider.appex; do
-            if [ ! -d "$APP/Contents/PlugIns/$REQUIRED" ]; then
-              echo "::error::required appex $REQUIRED is missing from $APP/Contents/PlugIns"
-              exit 1
-            fi
-          done
           for APPEX in "${APPEXES[@]}"; do
             APPEX_PLIST="$GROUP_DIR/$(basename "$APPEX").plist"
             codesign -d --entitlements - --xml "$APPEX" > "$APPEX_PLIST"
@@ -274,25 +265,16 @@ jobs:
           codesign -dv --verbose=4 "$APP" 2>&1 | grep -E 'Authority=Developer|TeamIdentifier'
           HOST_TEAM=$(codesign -dv --verbose=4 "$APP" 2>&1 | sed -n 's/^TeamIdentifier=//p')
 
+          # DBSYNC-95, DBSYNC-123: the bundle ships exactly one appex. The script refuses a missing File Provider
+          # appex and anything else in Contents/PlugIns. A bundle that fails this must never be published.
+          bash apps/desktop/scripts/check-bundle-appexes.sh "$APP"
           # Iterate over EVERY nested appex rather than one hardcoded path. Before DBSYNC-79 this
-          # named DropboxSyncFinderSync.appex literally, so a second extension would have shipped
-          # unverified — the exact class of gap that left the first appex unchecked until #84.
+          # named a single appex literally, so a second extension would have shipped unverified —
+          # the exact class of gap that left the first appex unchecked until #84.
           shopt -s nullglob
           APPEXES=("$APP"/Contents/PlugIns/*.appex)
-          if [ ${#APPEXES[@]} -eq 0 ]; then
-            echo "::error::no appex found under $APP/Contents/PlugIns"
-            exit 1
-          fi
-          # DBSYNC-95: the glob above would still pass if one of the two appexes silently went missing, so
-          # name both. A bundle without the File Provider appex must never be published.
-          for REQUIRED in DropboxSyncFinderSync.appex DropboxSyncFileProvider.appex; do
-            if [ ! -d "$APP/Contents/PlugIns/$REQUIRED" ]; then
-              echo "::error::required appex $REQUIRED is missing from $APP/Contents/PlugIns"
-              exit 1
-            fi
-          done
           # "${a[@]+"${a[@]}"}" — on the runner's Bash 3.2, iterating a possibly-empty array under
-          # `set -u` is an unbound-variable error. The guard above exits first, so this is belt and
+          # `set -u` is an unbound-variable error. The script above exits first, so this is belt and
           # braces; build-appex.sh uses the same idiom for the same reason.
           for APPEX in "${APPEXES[@]+"${APPEXES[@]}"}"; do
             echo "--- nested appex: $(basename "$APPEX")"

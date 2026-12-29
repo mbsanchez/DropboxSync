@@ -1,5 +1,7 @@
-//! Writes `overlay_state.json` for native shell integrations (Finder Sync on macOS,
-//! shell icon overlay DLL on Windows). See `native/macos/FinderSyncExtension/README.md`.
+//! Writes `overlay_state.json` for native shell integrations (the Windows shell surfaces).
+//! It is not written on macOS, where File Provider shows the state (DBSYNC-98). The App Group
+//! that holds the macOS data directory is described in
+//! `docs/adr/0005-macos-app-sandbox-app-group-and-signing.md`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -29,8 +31,8 @@ pub enum OverlayTier {
 }
 
 /// Versioned shell **status contract** (DBSYNC-51): the single source of per-path
-/// sync state read by every native surface — macOS Finder Sync badges, Linux
-/// file-manager emblems, and the Windows status column. Written atomically to
+/// sync state for native surfaces — Linux file-manager emblems and the Windows
+/// status column. Written atomically to
 /// `overlay_state.json` beside the database that produced it (DBSYNC-75).
 ///
 /// Schema (`version = 1`):
@@ -46,13 +48,10 @@ pub enum OverlayTier {
 /// and renders nothing — exactly what it did before the value existed. The bump rule
 /// above is for changes that would make an existing reader wrong, not merely incomplete.
 ///
-/// **Bumping `version` means changing both readers that exist today, in the same commit
-/// (DBSYNC-91)** — "both", not the three surfaces listed above: the Linux emblems and the
-/// Windows status column are still aspirational, and `native/windows/shell-overlay/` holds a
-/// README and no code.
-/// - `native/macos/FinderSyncExtension/BadgeDiff.swift` — `OverlayState.supportedVersion`.
-///   It refuses anything else outright: no badges, one log line. Leaving it behind does not
-///   degrade macOS, it turns macOS off.
+/// **Bumping `version` means checking the reader that exists today, in the same commit
+/// (DBSYNC-91).** The Linux emblems and the Windows status column are still aspirational, and
+/// `native/windows/shell-overlay/` holds a README and no code. Until DBSYNC-123 the macOS
+/// Finder Sync extension also read this file and refused an unknown `version`.
 /// - `native/windows/shell-menu/src/scope.rs` — reads only `sync_folder`, draws no badges,
 ///   and has no version guard by decision, not by oversight. It cannot show a wrong badge,
 ///   and a `sync_folder` it fails to find already costs nothing worse than a missing
@@ -164,8 +163,8 @@ fn refresh_overlay_state_inner(state: &AppState) -> AppResult<()> {
     // Beside the database, NOT via the global `app_data_dir()` (DBSYNC-75). In production
     // these are the same directory. Under `cargo test` they are not: the harness builds its
     // `AppState` on a `tempdir()`, and resolving globally here overwrote the running user's
-    // real `overlay_state.json` with a sync folder the test then deleted — leaving the
-    // Finder Sync extension pointed at nothing and every badge gone until it was repaired.
+    // real `overlay_state.json` with a sync folder the test then deleted — leaving its reader
+    // (until DBSYNC-123, the macOS Finder Sync extension) pointed at nothing.
     let dest = overlay_state_path(state.db.data_dir());
     let json = serde_json::to_string_pretty(&payload)?;
 
@@ -361,9 +360,9 @@ mod tests {
     ///
     /// Before the fix this function resolved its destination with `db::app_data_dir()`, so
     /// running it under `cargo test` overwrote the running user's real `overlay_state.json`
-    /// with a sync folder pointing at a tempdir the test then deleted. The Finder Sync
-    /// extension reads that file every two seconds, so the user's badges silently stopped
-    /// rendering — and the next person to validate badges by hand would have been debugging
+    /// with a sync folder pointing at a tempdir the test then deleted. Until DBSYNC-123 the
+    /// Finder Sync extension read that file every two seconds, so the user's badges silently
+    /// stopped rendering — and the next person to validate badges by hand would have been debugging
     /// the wrong thing entirely.
     ///
     /// Asserting the destination lands under the tempdir is what makes the regression

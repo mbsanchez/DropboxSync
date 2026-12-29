@@ -1,7 +1,7 @@
 # File Provider extension (DBSYNC-95)
 
 `DropboxSyncFileProvider.appex` is an `NSFileProviderReplicatedExtension` (extension point
-`com.apple.fileprovider-nonui`) written in Swift. It ships in every macOS build next to the Finder Sync appex
+`com.apple.fileprovider-nonui`) written in Swift. It is the only appex in the macOS build
 and does nothing until the host app registers a File Provider domain.
 
 It lists the host's projection of the Dropbox tree, downloads a file when it is opened, and sends creates,
@@ -18,7 +18,7 @@ the extension has no network and no keychain access) is
 | `Exchange.swift` | Asks the host for a file, or to write a change. |
 | `Info.plist` | Extension point, bare ObjC principal class, `NSExtensionFileProviderSupportsEnumeration`, `DBSyncAppGroupID`. Deliberately no `NSExtensionFileProviderDocumentGroup`. |
 | `DropboxSyncFileProvider.entitlements` | Template: sandbox plus `__APP_GROUP_ID__`. No network entitlement. |
-| `build-appex.sh` | Builds and signs the appex. Copied from the Finder Sync script. |
+| `build-appex.sh` | Builds and signs the appex. |
 | `DropboxSyncFileProvider.xcodeproj` | Deployment target 13.0, hardened runtime, `DEVELOPMENT_TEAM` empty. |
 
 ## Build
@@ -33,11 +33,11 @@ Output: `build/DropboxSyncFileProvider.appex` (gitignored). `npm run bundle:dev`
 this through `scripts/tauri-before-build.mjs`, and Tauri copies the appex into `Contents/PlugIns/` through
 `bundle.macOS.files`.
 
-**Signing is the same as the Finder Sync appex** (see its README, *Signing*): the entitlements are rendered
+**Signing** follows [ADR-0005](../../../../docs/adr/0005-macos-app-sandbox-app-group-and-signing.md): the entitlements are rendered
 from the template by `scripts/render-entitlements.mjs` into `build/`, with the group
 `<TEAM_ID>.com.dropboxsyncdesktop` taken from `APPLE_TEAM_ID`, signed manually with `--timestamp`, with no
 `get-task-allow`. The signature is final: Tauri does not re-sign the appex. The team id is never a literal in
-the tree. `scripts/appex-scripts.test.mjs` fails if the two build scripts drift apart on those flags.
+the tree. `scripts/appex-scripts.test.mjs` fails if the build script loses one of those flags.
 
 Check the result:
 
@@ -160,7 +160,8 @@ evicts. The system's Download Now and Remove Download are hidden. Rules and meas
 ## Live checks (with the maintainer)
 
 1. **Strip quarantine after copying the app.** `ditto` keeps the quarantine attribute, and a quarantined app
-   runs translocated from a randomised read-only path, where the extension is not found:
+   runs translocated from a randomised read-only path, where the extension is expected not to be found (not
+   verified on a live run):
    `xattr -dr com.apple.quarantine /Applications/DropboxSyncDesktop.app`.
 2. Switch on and relaunch (above).
 3. The domain mounts: `ls ~/Library/CloudStorage/` shows a `DropboxSync...` folder containing the Dropbox
@@ -171,7 +172,9 @@ evicts. The system's Download Now and Remove Download are hidden. Rules and meas
    `/usr/bin/log stream --predicate 'subsystem == "com.mobsanchez.dropboxsyncdesktop.fileprovider"'`
    shows `init`, `enumerator(for:)` and `enumerateItems rows=<n>`.
 6. No permission dialog appears at any point.
-7. Finder Sync badges still work outside the domain.
+7. The removed Finder Sync extension is no longer registered:
+   `pluginkit -m -i com.mobsanchez.dropboxsyncdesktop.findersync -v` lists nothing. If it still does, `-vv`
+   shows the path of the old copy of the app that holds it.
 
 ## If the domain does not mount
 

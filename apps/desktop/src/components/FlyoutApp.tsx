@@ -7,7 +7,7 @@ import { useTransferProgress } from "../hooks/useTransferProgress";
 import { usePlaceholderEvents } from "../hooks/usePlaceholderEvents";
 import { confirmAction } from "../confirm";
 import { formatBytes, formatSpeed } from "../format";
-import type { ActiveTransfer, ActivityEntry, FinderExtensionState, SyncConflict, SyncJob, TriggerSyncResponse } from "../types";
+import type { ActiveTransfer, ActivityEntry, SyncConflict, SyncJob, TriggerSyncResponse } from "../types";
 import "./FlyoutApp.css";
 
 type Section = "home" | "folders" | "activity";
@@ -353,23 +353,6 @@ function FlyoutApp() {
   const { startupLoading, authOk, syncFolderOk, syncFolder, fileProvider, finderExtension } =
     useStartupRequirements(pushLog);
 
-  /*
-    DBSYNC-86. Enabling the extension is not enough on its own — Finder has to reload the
-    plug-in, and until it does the badges stay absent and the user concludes it did not work.
-    There is no supported way to ask whether Finder has loaded it, so this infers the moment
-    from the disabled -> enabled transition the focus refresh already observes.
-
-    Deliberately a heuristic: it will occasionally suggest a restart that was not needed. That
-    costs one click. Staying silent costs a user who believes the app is broken.
-  */
-  const previousExtensionRef = useRef<FinderExtensionState>(finderExtension);
-  const [suggestFinderRestart, setSuggestFinderRestart] = useState(false);
-  useEffect(() => {
-    if (previousExtensionRef.current === "disabled" && finderExtension === "enabled") {
-      setSuggestFinderRestart(true);
-    }
-    previousExtensionRef.current = finderExtension;
-  }, [finderExtension]);
   const {
     status,
     jobs,
@@ -575,101 +558,20 @@ function FlyoutApp() {
       </nav>
 
       <div className="flyout-body">
-        {/*
-          DBSYNC-86. Only "disabled" warns: "notApplicable" means non-macOS or undetermined, and
-          a Windows user has no Finder extension to be told about. macOS re-registers the
-          plug-in disabled on every reinstall, so without this an app update silently switches
-          badges off and the app looks broken.
-        */}
-        {/*
-          Translocation (DBSYNC-88). Deliberately NOT folded into the "switched off" banner:
-          the extension is very probably fine, and sending the user to a settings checkbox
-          that is already ticked is what made this bug expensive. No "Open settings" button
-          here either, for the same reason — the fix is moving the app, nothing else.
-        */}
+        {/* Translocation (DBSYNC-88). No button: the fix is moving the app, nothing else. */}
         {finderExtension === "translocated" && (
           <div className="flyout-banner finder-extension-banner" role="alert">
             <div className="finder-extension-banner-body">
               <h3>Move DropboxSync to your Applications folder</h3>
               <p>
-                macOS is running this app from a temporary copy, which stops Finder badges from
-                working. Quit it, drag DropboxSyncDesktop into Applications, and open it from
-                there.
+                macOS is running this app from a temporary copy, which can stop Dropbox from
+                working in Finder. Quit it, drag DropboxSyncDesktop into Applications, and open it
+                from there.
               </p>
               <p className="finder-extension-banner-note">
                 This happens when an app is opened straight from a download. Moving it is a
                 one-time fix.
               </p>
-            </div>
-          </div>
-        )}
-
-        {finderExtension === "disabled" && (
-          <div className="flyout-banner finder-extension-banner" role="alert">
-            <div className="finder-extension-banner-body">
-              <h3>Finder badges are switched off</h3>
-              <p>
-                The Finder extension is disabled, so files in your sync folder show no status
-                icons. macOS turns it off again after some app updates.
-              </p>
-              {/*
-                Deliberately vague about the path. The first version named
-                "Privacy & Security -> Extensions -> Finder", which does not exist on
-                macOS 26: the button lands on General -> Login Items & Extensions, in a
-                sheet titled "File Providers". Apple has already moved this once, so the
-                button is the reliable route and the text only says where to look.
-              */}
-              <p className="finder-extension-banner-note">
-                Use the button below, or find DropboxSyncDesktop under System Settings
-                &rarr; General &rarr; Login Items &amp; Extensions.
-              </p>
-              <div className="mass-delete-banner-actions">
-                <button
-                  type="button"
-                  className="flyout-btn"
-                  onClick={() => void invoke("open_finder_extension_settings")}
-                >
-                  Open settings
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* The extension is on, but Finder may still be running the old plug-in. */}
-        {suggestFinderRestart && finderExtension === "enabled" && (
-          <div className="flyout-banner finder-extension-banner" role="alert">
-            <div className="finder-extension-banner-body">
-              <h3>Extension enabled &mdash; Finder may need restarting</h3>
-              {/*
-                Do not promise that windows close. macOS relaunches Finder and restores them,
-                so the old copy described something the user would never see — and when they
-                saw their windows still open, the honest conclusion was that nothing happened
-                (DBSYNC-88). Say what they WILL see instead.
-              */}
-              <p>
-                Finder keeps the previous plug-in until it restarts, so badges can stay missing
-                for a moment. Your open windows reopen by themselves.
-              </p>
-              <div className="mass-delete-banner-actions">
-                <button
-                  type="button"
-                  className="flyout-btn"
-                  onClick={() => {
-                    void invoke("restart_finder");
-                    setSuggestFinderRestart(false);
-                  }}
-                >
-                  Restart Finder
-                </button>
-                <button
-                  type="button"
-                  className="flyout-btn"
-                  onClick={() => setSuggestFinderRestart(false)}
-                >
-                  Dismiss
-                </button>
-              </div>
             </div>
           </div>
         )}
