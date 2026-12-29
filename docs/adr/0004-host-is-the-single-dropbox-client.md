@@ -437,9 +437,10 @@ there. Nothing is queued on the host: a failure answers the system, which retrie
   writes with 429 (40 of 50 parallel deletes, 2 of 6 parallel creates). A file larger than one 8 MiB chunk
   goes up in an upload session, and only its `finish` waits for the lane, so a long upload does not hold up
   other writes while its bytes travel. A write that waits for the lane longer than 240 s gives up without
-  sending anything. The extension's 600 s count from the host's last sign of life, not from the request:
-  while it works on a write the host touches `staging/<id>.alive` every minute, so an upload slower than
-  600 s is not abandoned and restarted from its first byte on every retry (CTO review of #240). Each step
+  sending anything. The extension gives up after 600 s of awake time without a sign of life, meaning a change
+  of `staging/<id>.alive`, not 600 s after the request: while it works on a write the host touches that mark
+  every minute, so an upload slower than 600 s is not abandoned and restarted
+  from its first byte on every retry (CTO review of #240). Each step
   is still bounded (request timeouts, the lane's 240 s), so the touches end, and every step first checks
   the extension's cancel marker, so nothing is written after it stopped waiting. Untested against a real
   slow link.
