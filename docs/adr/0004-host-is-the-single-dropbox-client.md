@@ -462,7 +462,9 @@ there. Nothing is queued on the host: a failure answers the system, which retrie
   files or more in Finder always asks, and the banner gives the count so far, since the rest has not arrived.
   An answer covers the operation: the calls waiting, the rest of the selection however long, and items the
   system sends again (a call that gave up waiting, even if the answer came after it gave up, and a confirmed
-  delete Dropbox did not take), which carry their answer whatever comes between. The rest of the selection
+  delete Dropbox did not take), which carry their answer whatever comes between. A call that gave up counts
+  as the selection's own delete only while the selection is still arriving: one that comes back later
+  still takes its answer, but does not reopen it for what follows. The rest of the selection
   takes the answer within 5 s of the item before it or of a confirmed delete returning, or, for a
   confirmation, while a delete it let through is still on its way to Dropbox, for up to 30 s from the later
   of the two, since the system sends the next item only as one returns. The write lane sends the deletes one at a

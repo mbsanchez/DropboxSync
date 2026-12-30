@@ -308,22 +308,26 @@ impl Exchange {
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let read = fs::read(&path);
-            // When the extension wrote it: how long it waited for this host (DBSYNC-127).
-            let written = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let request = fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Request>(&bytes).ok())
+                .filter(|r| r.version == EXCHANGE_VERSION);
+            // When the extension wrote a write request: how long it waited for this host (DBSYNC-127).
+            let is_write = request
+                .as_ref()
+                .is_some_and(|r| matches!(r.op, Op::Create | Op::Modify | Op::Delete));
+            let written = is_write
+                .then(|| fs::metadata(&path).and_then(|m| m.modified()).ok())
+                .flatten();
             if let Err(e) = fs::remove_file(&path) {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     tracing::warn!(error = %e, "File Provider exchange: cannot take a request");
                 }
                 continue;
             }
-            let request = read
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Request>(&bytes).ok())
-                .filter(|r| r.version == EXCHANGE_VERSION);
             match (request, valid_id(&id)) {
                 (Some(request), true) => {
-                    if matches!(request.op, Op::Create | Op::Modify | Op::Delete) {
+                    if is_write {
                         log_taken(&request, written, SystemTime::now());
                     }
                     taken.push((id, Pending::Serve(request)))

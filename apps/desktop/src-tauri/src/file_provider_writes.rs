@@ -520,8 +520,10 @@ struct Decided {
     burst: u64,
     confirm: bool,
     /// The answer, then each new item of the stream: a retry does not move it, so retries cannot keep it
-    /// open, and a retry on its way to Dropbox does not carry it either ([`DeleteGuard::sending`]). A delete
-    /// the answer let through moves it when it returns ([`InFlight`]).
+    /// open, and a retry on its way to Dropbox does not carry it either ([`DeleteGuard::sending`]), except
+    /// a call of the answered burst that gave up waiting and comes back while the stream is still open
+    /// (`gave_up`). A delete the answer let through moves it when it returns ([`InFlight`]). That move
+    /// reads the real clock, not `admit`'s: the tests that depend on it run on `Instant::now`.
     stream_from: Instant,
 }
 
@@ -662,9 +664,17 @@ impl DeleteGuard {
                 Some(Some(confirm)) => {
                     st.pending.remove(&item_id);
                     arrived.log("answered-retry", &st);
+                    // A call that gave up is the answer's own delete only while its stream is open: a
+                    // retry after the stream ended must not reopen it when it returns (CTO review).
+                    let open = st
+                        .decided
+                        .filter(|d| t.saturating_duration_since(d.stream_from) <= policy.stall)
+                        .map(|d| d.burst);
                     return match st.gave_up.remove(&item_id) {
-                        Some(burst) => decided_answer(&mut st, item_id, burst, confirm),
-                        None => answer_for(confirm),
+                        Some(burst) if open == Some(burst) => {
+                            decided_answer(&mut st, item_id, burst, confirm)
+                        }
+                        _ => answer_for(confirm),
                     };
                 }
                 // Its burst is still held: it waits again with it. Held or not, it is not pending now.
@@ -3126,6 +3136,73 @@ mod tests {
         assert_eq!(decisions.holds.load(Ordering::SeqCst), 1, "asked once");
         drop(release);
         results_of(sending);
+    }
+
+    /// Found in CTO review: a call that gave up and came back after its answer's stream ended was still
+    /// counted for that answer, and its return reopened the stream, so a new mass deletion made right
+    /// after went to Dropbox unasked.
+    ///
+    /// Proof this test can fail: counting a gave-up retry for its answer whatever the stream's state.
+    #[test]
+    fn a_late_retry_of_a_call_that_gave_up_does_not_reopen_the_answer() {
+        const LATE: DeletePolicy = DeletePolicy {
+            patience: Duration::from_millis(50),
+            ..FAST
+        };
+        let (guard, decisions) = pair();
+        let held: Vec<_> = (1..=32)
+            .map(|item| {
+                let (guard, decisions) = (guard.clone(), decisions.clone());
+                std::thread::spawn(move || {
+                    guard.admit(
+                        item,
+                        1,
+                        100,
+                        &LATE,
+                        &*decisions,
+                        &Instant::now,
+                        &std::thread::sleep,
+                    )
+                })
+            })
+            .collect();
+        assert!(results(held).iter().all(|a| *a == Admission::StillHeld));
+        decisions.confirm();
+        let retry = |item| {
+            guard.admit(
+                item,
+                1,
+                100,
+                &LATE,
+                &*decisions,
+                &Instant::now,
+                &std::thread::sleep,
+            )
+        };
+
+        // The first retry settles the answer and returns; then the stream ends.
+        assert_eq!(retry(1), Admission::ProceedConfirmed);
+        let (first, first_sending) = with_dropbox(&guard, [1]);
+        drop(first);
+        results_of(first_sending);
+        std::thread::sleep(LATE.stall + LATE.stream_gap * 2);
+        assert!(guard.lock().in_flight.is_empty());
+
+        // A late retry still takes its own answer, but returning does not reopen it.
+        assert_eq!(retry(2), Admission::ProceedConfirmed);
+        let (second, second_sending) = with_dropbox(&guard, [2]);
+        drop(second);
+        results_of(second_sending);
+
+        let fresh = burst_of(&guard, &decisions, 101..=132, 1, 100);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            decisions.holds.load(Ordering::SeqCst),
+            2,
+            "the new selection is asked about"
+        );
+        decisions.restore();
+        assert!(results(fresh).iter().all(|a| *a == Admission::Refuse));
     }
 
     fn results_of<T>(handles: Vec<std::thread::JoinHandle<T>>) -> Vec<T> {
