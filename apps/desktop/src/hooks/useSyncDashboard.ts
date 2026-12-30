@@ -19,10 +19,12 @@ export function useSyncDashboard(pushLog: (line: string) => void) {
   const [conflicts, setConflicts] = useState<SyncConflict[]>([]);
   const [massDeletePaused, setMassDeletePaused] = useState(false);
   const [massDeleteRestorable, setMassDeleteRestorable] = useState(false);
+  const [massDeleteAnswered, setMassDeleteAnswered] = useState(false);
   const [cutoverNotice, setCutoverNotice] = useState<string | null>(null);
   const prevSyncRunningRef = useRef(false);
 
-  const refreshDashboard = useCallback(async () => {
+  /** Reads the dashboard and shows it; returns it, or null when the read failed. */
+  const refreshDashboard = useCallback(async (): Promise<SyncDashboard | null> => {
     try {
       const dashboard = await invoke<SyncDashboard>("get_sync_dashboard");
       setStatus(dashboard.status);
@@ -30,9 +32,12 @@ export function useSyncDashboard(pushLog: (line: string) => void) {
       setConflicts(dashboard.conflicts);
       setMassDeletePaused(dashboard.massDeletePaused);
       setMassDeleteRestorable(dashboard.massDeleteRestorable);
+      setMassDeleteAnswered(dashboard.massDeleteAnswered);
       setCutoverNotice(dashboard.cutoverNotice ?? null);
+      return dashboard;
     } catch (e) {
       pushLog(`Dashboard refresh failed: ${String(e)}`);
+      return null;
     }
   }, [pushLog]);
 
@@ -65,6 +70,7 @@ export function useSyncDashboard(pushLog: (line: string) => void) {
   // DBSYNC-64: user reviewed the blocked deletion batch and wants to proceed.
   // Sets a one-shot backend override for the next scan/sweep and clears the pause.
   // `finder`: the banner showed the Finder question (the one that can also be restored).
+  // The banner refreshes itself until the pause clears (DBSYNC-127, `heldDeletions.ts`).
   const confirmPendingDeletions = useCallback(async (finder: boolean) => {
     try {
       await invoke("confirm_pending_deletions", { finder });
@@ -72,8 +78,7 @@ export function useSyncDashboard(pushLog: (line: string) => void) {
     } catch (error) {
       pushLog(`Confirm pending deletions error: ${String(error)}`);
     }
-    await refreshDashboard();
-  }, [pushLog, refreshDashboard]);
+  }, [pushLog]);
 
   // DBSYNC-95: the user refused deletions made in Finder; the system restores the files.
   const rejectPendingDeletions = useCallback(async () => {
@@ -83,8 +88,7 @@ export function useSyncDashboard(pushLog: (line: string) => void) {
     } catch (error) {
       pushLog(`Refuse pending deletions error: ${String(error)}`);
     }
-    await refreshDashboard();
-  }, [pushLog, refreshDashboard]);
+  }, [pushLog]);
 
   const dismissCutoverNotice = useCallback(async () => {
     try {
@@ -165,6 +169,28 @@ export function useSyncDashboard(pushLog: (line: string) => void) {
     return () => window.clearInterval(id);
   }, [status.syncRunning, refreshDashboard]);
 
+  // DBSYNC-127: while a mass deletion is held, keep the banner current. The pause clears when a waiting
+  // delete takes the answer, and a selection can be held while the window is open; neither runs a sync,
+  // so without this the banner showed until the window regained focus.
+  // One read at a time: the next is scheduled once the last returned.
+  useEffect(() => {
+    if (!massDeletePaused) return;
+    let active = true;
+    let timer: number | undefined;
+    const tick = () => {
+      timer = window.setTimeout(() => {
+        void refreshDashboard().finally(() => {
+          if (active) tick();
+        });
+      }, 1000);
+    };
+    tick();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [massDeletePaused, refreshDashboard]);
+
   useEffect(() => {
     const prev = prevSyncRunningRef.current;
     if (prev && !status.syncRunning) {
@@ -184,6 +210,7 @@ export function useSyncDashboard(pushLog: (line: string) => void) {
     conflicts,
     massDeletePaused,
     massDeleteRestorable,
+    massDeleteAnswered,
     cutoverNotice,
     dismissCutoverNotice,
     rejectPendingDeletions,

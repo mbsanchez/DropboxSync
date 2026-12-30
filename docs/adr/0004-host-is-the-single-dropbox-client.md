@@ -460,11 +460,22 @@ there. Nothing is queued on the host: a failure answers the system, which retrie
   files or more the one-by-one stream that follows (about 1.5 deletes a second through the write lane)
   could never reach 200 within the window, so a whole folder would have gone unasked. The cost: deleting 32
   files or more in Finder always asks, and the banner gives the count so far, since the rest has not arrived.
-  An answer covers the operation: the calls waiting, the rest of the selection while it keeps arriving with
-  no pause over 5 s (one Dropbox delete), however long, and items the system sends again (a call that gave
-  up waiting, a confirmed delete Dropbox did not take), which carry their answer whatever comes between. A
-  pause ends it, and any later delete is a new question, including the same files deleted again after a
-  restore: the system does not retry a `deletionRejected`. A burst under 32 is judged together with the
+  An answer covers the operation: the calls waiting, the rest of the selection however long, and items the
+  system sends again (a call that gave up waiting, even if the answer came after it gave up, and a confirmed
+  delete Dropbox did not take), which carry their answer whatever comes between. A call that gave up counts
+  as the selection's own delete only while the selection is still arriving: one that comes back later
+  still takes its answer, but does not reopen it for what follows. The rest of the selection
+  takes the answer within 5 s of the item before it or of a confirmed delete returning, or, for a
+  confirmation, while a delete it let through is still on its way to Dropbox, for up to 30 s from the later
+  of the two, since the system sends the next item only as one returns. The write lane sends the deletes one at a
+  time, so with 32 waiting a call lasts 16 s at the median and up to 3 min, and the calls return about 0.75
+  s apart but now and then seconds apart: a 3000-file selection was asked about again after 27 minutes, most
+  likely on one gap over 5 s (DBSYNC-127). The cost: a deletion of something else made within 30 s while
+  the tail is in flight takes the confirmation, as one within 5 s always did, and its items keep it when
+  the system sends them again. A refusal sends nothing and is carried by the 5 s gap alone; a retry carries
+  its own answer and keeps no other open. Once the stream stopped, any later delete is a new question,
+  including the same files deleted again after a restore: the system does not retry a
+  `deletionRejected`. A burst under 32 is judged together with the
   small bursts let through in the last 60 s, so small selections made one after another are asked about
   once they add up; those let through before the question have gone. A confirmation empties the window. A
   burst is judged before another can start, so a delete that arrives as a mass deletion settles cannot let

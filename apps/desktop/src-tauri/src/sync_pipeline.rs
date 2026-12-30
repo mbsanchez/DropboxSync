@@ -1928,6 +1928,24 @@ pub(crate) fn mass_delete_pause_active(state: &AppState) -> AppResult<bool> {
     Ok(sync_folder_deletions_held(state)? || finder_deletions_held(state)?)
 }
 
+/// Whether the question on the banner has been answered, and the answer waits to be taken: by the next
+/// delete Finder sends, or the next scan or sweep (DBSYNC-127). A question asked more than `patience` ago
+/// has nobody waiting for it, so the banner would ask again and again until then.
+pub(crate) fn mass_delete_answer_pending(state: &AppState) -> AppResult<bool> {
+    if sync_folder_deletions_held(state)? {
+        return Ok(state
+            .db
+            .get_app_config(MASS_DELETE_OVERRIDE_KEY)?
+            .as_deref()
+            == Some("1"));
+    }
+    Ok(finder_deletions_held(state)?
+        && state
+            .db
+            .get_app_config(MASS_DELETE_ANSWER_FINDER_KEY)?
+            .is_some_and(|a| !a.is_empty()))
+}
+
 /// Whether the banner shows the Finder question, which is the one that can also be refused: the sync
 /// folder's question comes first when both are held.
 pub(crate) fn finder_question_on_screen(state: &AppState) -> AppResult<bool> {
@@ -4316,6 +4334,35 @@ mod tests {
             super::answer_mass_deletion(&state, true, true).unwrap();
             assert_eq!(super::take_finder_answer(&state).unwrap(), Some(true));
         }
+    }
+
+    /// DBSYNC-127: an answer nobody has taken yet (every waiting delete gave up) is shown as given, so the
+    /// banner does not ask again; it is the question on screen that counts.
+    ///
+    /// Proof this test can fail: reading the Finder answer while the sync folder's question is on top, or
+    /// not reading it at all.
+    #[test]
+    fn an_answer_waiting_to_be_taken_is_pending_for_its_own_question() {
+        let dir = tempdir().unwrap();
+        let state = build_state(dir.path());
+        hold_finder(&state);
+        assert!(!super::mass_delete_answer_pending(&state).unwrap());
+        super::answer_mass_deletion(&state, true, true).unwrap();
+        assert!(super::mass_delete_answer_pending(&state).unwrap());
+        assert_eq!(super::take_finder_answer(&state).unwrap(), Some(true));
+        assert!(!super::mass_delete_answer_pending(&state).unwrap(), "taken");
+
+        super::answer_mass_deletion(&state, false, true).unwrap();
+        state
+            .db
+            .set_app_config(super::MASS_DELETE_BLOCKED_SCAN_KEY, "held")
+            .unwrap();
+        assert!(
+            !super::mass_delete_answer_pending(&state).unwrap(),
+            "the sync folder's question is on screen, unanswered"
+        );
+        super::answer_mass_deletion(&state, true, false).unwrap();
+        assert!(super::mass_delete_answer_pending(&state).unwrap());
     }
 
     /// The banner shows the sync folder's question first. A click answers the question the user saw,

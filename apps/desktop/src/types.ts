@@ -67,6 +67,9 @@ export type SyncDashboard = {
   /** DBSYNC-95: the held deletions were made in Finder, so they can also be refused
    *  (`reject_pending_deletions`), which restores the files. */
   massDeleteRestorable: boolean;
+  /** DBSYNC-127: the question was answered and the answer waits to be taken; the banner says so
+   *  instead of asking again. */
+  massDeleteAnswered: boolean;
   /** DBSYNC-121: the cutover dropped local changes from the old sync folder; shown until
    *  `dismiss_cutover_notice`. */
   cutoverNotice: string | null;
