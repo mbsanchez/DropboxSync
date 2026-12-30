@@ -325,6 +325,7 @@ pub(crate) fn delete_guarded(
             return WriteOutcome::Retry;
         }
     };
+    let admitting = Instant::now();
     let admission = DELETE_GUARD.admit(
         item_id,
         weight,
@@ -334,26 +335,44 @@ pub(crate) fn delete_guarded(
         &Instant::now,
         &std::thread::sleep,
     );
-    match admission {
+    let admit_ms = admitting.elapsed().as_millis();
+    let sending = Instant::now();
+    let outcome = match admission {
         Admission::Proceed => delete(&state.db, dropbox, item_id, base_version, seen),
         Admission::ProceedConfirmed => send_confirmed(&DELETE_GUARD, item_id, || {
             delete(&state.db, dropbox, item_id, base_version, seen)
         }),
         Admission::Refuse => WriteOutcome::DeletionRejected,
         Admission::StillHeld => WriteOutcome::Retry,
-    }
+    };
+    // DBSYNC-127: where a delete's time went, the breaker's wait or Dropbox's call.
+    tracing::info!(
+        item_id,
+        admission = ?admission,
+        admit_ms,
+        dropbox_ms = sending.elapsed().as_millis(),
+        outcome = ?outcome,
+        "File Provider delete: done"
+    );
+    outcome
 }
 
 /// A delete the user confirmed. Marked before the call, so a duplicate request arriving meanwhile takes
 /// the answer too, and cleared once Dropbox answered for good: an outcome the system asks again about
 /// (a busy Dropbox, offline) keeps the answer for the retry.
+///
+/// While it is on its way to Dropbox it keeps the answer it was let through by open
+/// ([`DeleteGuard::admit`]): the system sends the selection's next item only as one of these returns, so
+/// the gap between two of its items is the write lane's pace, not the user's.
 fn send_confirmed(
     guard: &DeleteGuard,
     item_id: i64,
     send: impl FnOnce() -> WriteOutcome,
 ) -> WriteOutcome {
     guard.unfinished(item_id);
+    let flight = guard.sending(item_id);
     let outcome = send();
+    drop(flight);
     if !matches!(outcome, WriteOutcome::Retry | WriteOutcome::Failed(_)) {
         guard.finished(item_id);
     }
@@ -448,12 +467,22 @@ pub(crate) fn delete(
 /// account the stream that followed never added up to a mass deletion within the window.
 ///
 /// An answer covers the operation it was asked about: the calls waiting when it comes, the rest of the
-/// selection (new items that keep arriving within [`DeletePolicy::stream_gap`] of the answer or of the one
-/// before them: the system sends the rest as the held calls return), and the items the system sends
-/// again: a call that gave up waiting, or a confirmed delete Dropbox did not take. Those carry their answer
-/// with them, so a later burst does not take it from them. Once the stream pauses, any other delete starts
-/// a new burst. The system does not retry a `deletionRejected`, so the same files deleted again after a
-/// restore are a new question.
+/// selection, and the items the system sends again: a call that gave up waiting (also when the answer came
+/// after it gave up), or a confirmed delete Dropbox did not take. Those carry their answer with them, so a
+/// later burst does not take it from them.
+///
+/// The rest of the selection is what the system sends as the confirmed calls return: a new item takes the
+/// answer within [`DeletePolicy::stream_gap`] of the answer, of the item before it or of a confirmed delete
+/// returning, or, for a confirmation, while a delete it let through is still on its way to Dropbox, for up
+/// to [`DeletePolicy::stall`]. The second carries a long selection: the write lane sends the deletes one at a
+/// time, so with every slot waiting on it the calls return about 0.75 s apart but now and then seconds
+/// apart (DBSYNC-127, measured on 3000 files: calls of 16 s at the median, up to 3 min, gaps up to 3.4 s;
+/// a 3000-file selection was asked about again after 27 minutes, most likely on one gap over 5 s). Its
+/// cost: a deletion of something else made while the tail is still in flight, within `stall` of the
+/// last item or of the last confirmed delete returning, takes the confirmation, as one within
+/// `stream_gap` always did; its items then carry it as their own when they are sent again. Once the
+/// stream stopped, any other delete starts a new burst. The system does not retry a `deletionRejected`,
+/// so the same files deleted again after a restore are a new question.
 pub(crate) struct DeleteGuard {
     state: Mutex<GuardState>,
 }
@@ -475,6 +504,15 @@ struct GuardState {
     recent: VecDeque<(Instant, usize)>,
     /// What `recent` held when the burst on screen was held, so its count includes it.
     held_base: usize,
+    /// Items let through by a confirmation, with the burst it answered, until their send starts.
+    confirmed_by: BTreeMap<i64, u64>,
+    /// Those being sent ([`send_confirmed`]): the burst they answer, and how many calls of the item.
+    in_flight: BTreeMap<i64, (u64, usize)>,
+    /// Calls of a held burst that gave up waiting and were then confirmed: sent again, they are that
+    /// burst's own deletes, not retries of something Dropbox refused, so they count for it. Found in
+    /// review: an answer given after every call gave up was carried by nothing, and a slow lane asked
+    /// about the rest of the selection again.
+    gave_up: BTreeMap<i64, u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -482,7 +520,8 @@ struct Decided {
     burst: u64,
     confirm: bool,
     /// The answer, then each new item of the stream: a retry does not move it, so retries cannot keep it
-    /// open.
+    /// open, and a retry on its way to Dropbox does not carry it either ([`DeleteGuard::sending`]). A delete
+    /// the answer let through moves it when it returns ([`InFlight`]).
     stream_from: Instant,
 }
 
@@ -512,9 +551,14 @@ pub(crate) trait DeleteDecisions {
 
 pub(crate) struct DeletePolicy {
     pub(crate) settle: Duration,
-    /// How long the rest of an answered selection may pause between two items and still take the answer.
-    /// Over one Dropbox delete: a confirmed selection arrives one item per finished delete.
+    /// How long the rest of an answered selection may pause between two items and still take the answer
+    /// when none of the deletes it let through is on its way to Dropbox ([`DeletePolicy::stall`]).
     pub(crate) stream_gap: Duration,
+    /// The longest a confirmed selection's stream may stop while its confirmed deletes are still on their
+    /// way to Dropbox, counted from the last item or the last confirmed delete returning, whichever is
+    /// later: past it, the next delete is a new question whatever is still in flight. It bounds
+    /// how long the tail of a confirmed selection can lend its answer to a deletion of something else.
+    pub(crate) stall: Duration,
     /// How far back deletes let through still count towards the next burst.
     pub(crate) window: Duration,
     /// How long one call waits for the user before it answers `StillHeld`. Under the extension's own
@@ -527,6 +571,7 @@ impl DeletePolicy {
     pub(crate) const LIVE: Self = Self {
         settle: Duration::from_millis(1500),
         stream_gap: Duration::from_secs(5),
+        stall: Duration::from_secs(30),
         window: Duration::from_secs(60),
         patience: Duration::from_secs(500),
         poll: Duration::from_millis(200),
@@ -547,6 +592,9 @@ impl DeleteGuard {
                 pending: BTreeMap::new(),
                 recent: VecDeque::new(),
                 held_base: 0,
+                confirmed_by: BTreeMap::new(),
+                in_flight: BTreeMap::new(),
+                gave_up: BTreeMap::new(),
             }),
         }
     }
@@ -555,9 +603,28 @@ impl DeleteGuard {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A confirmed delete of this item is on its way to Dropbox until the returned mark drops, a panic
+    /// included. Only an item a confirmation let through counts, for that confirmation: a retry the
+    /// system sends again carries its answer but keeps no later answer open.
+    fn sending(&self, item_id: i64) -> InFlight<'_> {
+        let mut st = self.lock();
+        let burst = st.confirmed_by.remove(&item_id);
+        if let Some(burst) = burst {
+            let entry = st.in_flight.entry(item_id).or_insert((burst, 0));
+            *entry = (burst, entry.1 + 1);
+        }
+        InFlight {
+            guard: self,
+            item_id,
+            counted: burst.is_some(),
+        }
+    }
+
     /// The confirmed delete of this item is done: nothing of it is sent again.
     pub(crate) fn finished(&self, item_id: i64) {
-        self.lock().pending.remove(&item_id);
+        let mut st = self.lock();
+        st.pending.remove(&item_id);
+        st.gave_up.remove(&item_id);
     }
 
     /// Whether a delete of this item is held, still gathering, or waiting to be sent again.
@@ -590,10 +657,15 @@ impl DeleteGuard {
         let mine = {
             let mut st = self.lock();
             let t = now();
+            let arrived = Arrival::new(&st, item_id, t);
             match st.pending.get(&item_id).copied() {
                 Some(Some(confirm)) => {
                     st.pending.remove(&item_id);
-                    return answer_for(confirm);
+                    arrived.log("answered-retry", &st);
+                    return match st.gave_up.remove(&item_id) {
+                        Some(burst) => decided_answer(&mut st, item_id, burst, confirm),
+                        None => answer_for(confirm),
+                    };
                 }
                 // Its burst is still held: it waits again with it. Held or not, it is not pending now.
                 Some(None) => {
@@ -609,19 +681,28 @@ impl DeleteGuard {
                     let member = st.burst_items.contains(&item_id);
                     decide(&mut st, confirm, t, decisions);
                     if member {
-                        return answer_for(confirm);
+                        arrived.log("answered-member", &st);
+                        let burst = st.burst;
+                        return decided_answer(&mut st, item_id, burst, confirm);
                     }
                     start_burst(&mut st);
                 }
             }
             if !st.held {
                 let current = st.burst;
+                let carried = st.decided.is_some_and(|d| in_flight_for(&st, d.burst));
                 if let Some(d) = st.decided.as_mut() {
+                    // An answer is carried only by the deletes it let through on their way to Dropbox: a
+                    // refusal lets none through, and those of another answer, or retries, do not count.
+                    // Carried or not, a stream that stopped for `stall` is over.
+                    let gap = t.saturating_duration_since(d.stream_from);
                     let rest_of_selection = d.burst == current
-                        && t.saturating_duration_since(d.stream_from) <= policy.stream_gap;
+                        && (gap <= policy.stream_gap || (carried && gap <= policy.stall));
                     if rest_of_selection {
                         d.stream_from = t;
-                        return answer_for(d.confirm);
+                        let (burst, confirm) = (d.burst, d.confirm);
+                        arrived.log("rest-of-selection", &st);
+                        return decided_answer(&mut st, item_id, burst, confirm);
                     }
                 }
                 let decided_burst = st.decided.is_some_and(|d| d.burst == st.burst);
@@ -644,13 +725,19 @@ impl DeleteGuard {
                 }
             }
             st.last_arrival = Some(t);
+            let path = if st.burst == arrived.burst {
+                "joined-burst"
+            } else {
+                "new-burst"
+            };
+            arrived.log(path, &st);
             st.burst
         };
         // Let the burst finish arriving.
         loop {
-            let st = self.lock();
+            let mut st = self.lock();
             if st.burst != mine {
-                return earlier_burst(&st, mine);
+                return earlier_burst(&mut st, item_id, mine);
             }
             if st.held || st.judged {
                 break;
@@ -667,7 +754,7 @@ impl DeleteGuard {
         {
             let mut st = self.lock();
             if st.burst != mine {
-                return earlier_burst(&st, mine);
+                return earlier_burst(&mut st, item_id, mine);
             }
             if !st.judged {
                 judge(&mut st, now(), tracked, policy, decisions);
@@ -681,13 +768,13 @@ impl DeleteGuard {
             {
                 let mut st = self.lock();
                 if let Some(d) = st.decided.filter(|d| d.burst == mine) {
-                    return answer_for(d.confirm);
+                    return decided_answer(&mut st, item_id, mine, d.confirm);
                 }
                 // Only a call of the burst on screen may take the answer.
                 if st.held && st.burst == mine {
                     if let Some(confirm) = decisions.answer() {
                         decide(&mut st, confirm, now(), decisions);
-                        return answer_for(confirm);
+                        return decided_answer(&mut st, item_id, mine, confirm);
                     }
                 }
                 if now().saturating_duration_since(started) >= policy.patience {
@@ -703,11 +790,99 @@ impl DeleteGuard {
 /// How many deletes the system keeps in flight at once (measured with 50- and 300-file selections).
 const SATURATED_BURST: usize = 32;
 
+/// A confirmed delete being sent ([`DeleteGuard::sending`]); dropping it, on return or on a panic, ends it.
+struct InFlight<'a> {
+    guard: &'a DeleteGuard,
+    item_id: i64,
+    counted: bool,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if !self.counted {
+            return;
+        }
+        let mut st = self.guard.lock();
+        let Some(&(burst, count)) = st.in_flight.get(&self.item_id) else {
+            return;
+        };
+        if count <= 1 {
+            st.in_flight.remove(&self.item_id);
+        } else {
+            st.in_flight.insert(self.item_id, (burst, count - 1));
+        }
+        // A delete of the answer returning is the stream moving: the system sends the next item now. So
+        // `stall` counts from the last one, not from the answer, and a lane busy when the user answered
+        // (an upload) does not end the selection before its first item (review of DBSYNC-127).
+        if let Some(d) = st.decided.as_mut().filter(|d| d.burst == burst) {
+            d.stream_from = d.stream_from.max(Instant::now());
+        }
+    }
+}
+
+/// Whether a delete this confirmation let through is still on its way to Dropbox.
+fn in_flight_for(st: &GuardState, burst: u64) -> bool {
+    st.in_flight.values().any(|(b, _)| *b == burst)
+}
+
+/// The answer a call takes from a decision about `burst`. A confirmed one is remembered for
+/// [`DeleteGuard::sending`], so the send it starts keeps that confirmation open.
+fn decided_answer(st: &mut GuardState, item_id: i64, burst: u64, confirm: bool) -> Admission {
+    if confirm {
+        st.confirmed_by.insert(item_id, burst);
+    }
+    answer_for(confirm)
+}
+
+/// One delete as it reached the guard, logged with the way it was answered (DBSYNC-127): enough to tell
+/// from the log alone why a confirmed selection was held again. Ids and timings only.
+struct Arrival {
+    item_id: i64,
+    burst: u64,
+    /// Since the answer's stream last moved: over [`DeletePolicy::stream_gap`], the answer no longer
+    /// covers a new item.
+    since_stream_ms: Option<u128>,
+    since_last_arrival_ms: Option<u128>,
+    /// Waiting to be sent again with its answer, or with its burst still held.
+    pending: bool,
+}
+
+impl Arrival {
+    fn new(st: &GuardState, item_id: i64, t: Instant) -> Self {
+        Self {
+            item_id,
+            burst: st.burst,
+            since_stream_ms: st
+                .decided
+                .map(|d| t.saturating_duration_since(d.stream_from).as_millis()),
+            since_last_arrival_ms: st
+                .last_arrival
+                .map(|at| t.saturating_duration_since(at).as_millis()),
+            pending: st.pending.contains_key(&item_id),
+        }
+    }
+
+    fn log(&self, path: &'static str, st: &GuardState) {
+        tracing::info!(
+            item_id = self.item_id,
+            path,
+            pending = self.pending,
+            since_stream_ms = self.since_stream_ms,
+            since_last_arrival_ms = self.since_last_arrival_ms,
+            answer_in_flight = st.decided.is_some_and(|d| in_flight_for(st, d.burst)),
+            burst = st.burst,
+            burst_items = st.burst_items.len(),
+            held = st.held,
+            "File Provider delete: reached the breaker"
+        );
+    }
+}
+
 /// What a call of an earlier burst answers once a later one began: that burst's answer if it had one,
 /// or it was judged and let through.
-fn earlier_burst(st: &GuardState, mine: u64) -> Admission {
+fn earlier_burst(st: &mut GuardState, item_id: i64, mine: u64) -> Admission {
     match st.decided.filter(|d| d.burst == mine) {
-        Some(d) => answer_for(d.confirm),
+        Some(d) => decided_answer(st, item_id, mine, d.confirm),
         None => Admission::Proceed,
     }
 }
@@ -764,10 +939,17 @@ fn decide(st: &mut GuardState, confirm: bool, at: Instant, decisions: &dyn Delet
         confirm,
         stream_from: at,
     });
-    for answer in st.pending.values_mut() {
+    let burst = st.burst;
+    let mut gave_up = Vec::new();
+    for (item, answer) in st.pending.iter_mut() {
         if answer.is_none() {
             *answer = Some(confirm);
+            gave_up.push(*item);
         }
+    }
+    if confirm {
+        st.gave_up
+            .extend(gave_up.into_iter().map(|item| (item, burst)));
     }
     decisions.release();
 }
@@ -2470,6 +2652,7 @@ mod tests {
     const FAST: DeletePolicy = DeletePolicy {
         settle: Duration::from_millis(80),
         stream_gap: Duration::from_millis(120),
+        stall: Duration::from_millis(1500),
         window: Duration::from_millis(600),
         patience: Duration::from_secs(5),
         poll: Duration::from_millis(5),
@@ -2655,6 +2838,298 @@ mod tests {
         assert_eq!(decisions.holds.load(Ordering::SeqCst), 2);
         decisions.restore();
         assert!(results(fresh).iter().all(|a| *a == Admission::Refuse));
+    }
+
+    /// Confirmed deletes of the selection, each held "with Dropbox" until `release` is dropped or sent to.
+    fn with_dropbox(
+        guard: &Arc<DeleteGuard>,
+        items: impl IntoIterator<Item = i64>,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        Vec<std::thread::JoinHandle<WriteOutcome>>,
+    ) {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(wait));
+        let handles = items
+            .into_iter()
+            .map(|item| {
+                let (guard, wait) = (guard.clone(), wait.clone());
+                std::thread::spawn(move || {
+                    send_confirmed(&guard, item, || {
+                        let _ = wait.lock().unwrap().recv();
+                        WriteOutcome::Deleted
+                    })
+                })
+            })
+            .collect();
+        (release, handles)
+    }
+
+    /// DBSYNC-127, measured on a 3000-file Finder delete: the write lane sends the deletes one at a time,
+    /// so with every slot waiting on it a confirmed call takes 16 s at the median and up to 3 min, and the
+    /// selection's next item comes only as one returns. A pause longer than the stream gap would start a
+    /// new burst, fill it to 32 and ask again, most likely what asked after 27 minutes on 12-15. Here the
+    /// confirmed deletes are still on their way through a pause of three gaps.
+    ///
+    /// Proof this test can fail: without the in-flight rule (the fixed gap alone) the late items start a
+    /// new burst and are held.
+    #[test]
+    fn a_confirmed_selection_keeps_its_answer_while_dropbox_is_slow() {
+        let (guard, decisions) = decided(true);
+        let (release, sending) = with_dropbox(&guard, 1..=30);
+        std::thread::sleep(FAST.stream_gap * 3);
+
+        let late = burst_of(&guard, &decisions, 31..=62, 1, 100);
+        assert!(
+            results(late)
+                .iter()
+                .all(|a| *a == Admission::ProceedConfirmed),
+            "the rest of the selection is not held"
+        );
+        assert_eq!(decisions.holds.load(Ordering::SeqCst), 1, "asked once");
+
+        drop(release);
+        assert!(results_of(sending)
+            .iter()
+            .all(|o| *o == WriteOutcome::Deleted));
+    }
+
+    /// The other side of the in-flight rule: once the selection's last confirmed delete has returned and
+    /// the stream paused, another deletion is a new question (DBSYNC-64), and a refusal is never carried
+    /// by deletes in flight.
+    ///
+    /// Proof this test can fail: never counting a delete as returned keeps the answer open for good, and
+    /// the new selection goes through unasked; counting a send the refusal did not let through (any send,
+    /// for the answer on screen) refuses it unasked.
+    #[test]
+    fn a_new_selection_after_the_confirmed_deletes_returned_is_asked_about() {
+        let (guard, decisions) = decided(true);
+        let (release, sending) = with_dropbox(&guard, 1..=30);
+        std::thread::sleep(FAST.settle);
+        drop(release);
+        assert!(results_of(sending)
+            .iter()
+            .all(|o| *o == WriteOutcome::Deleted));
+        std::thread::sleep(FAST.stream_gap * 3);
+
+        let fresh = burst_of(&guard, &decisions, 101..=130, 1, 100);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            fresh.iter().all(|h| !h.is_finished()),
+            "the new selection is held"
+        );
+        assert_eq!(decisions.holds.load(Ordering::SeqCst), 2);
+        decisions.restore();
+        assert!(results(fresh).iter().all(|a| *a == Admission::Refuse));
+
+        // A refusal with confirmed deletes of the earlier answer still in flight: they do not stretch it.
+        let (release, sending) = with_dropbox(&guard, 201..=202);
+        std::thread::sleep(FAST.stream_gap * 3);
+        let own = guard.admit(
+            999,
+            1,
+            100,
+            &FAST,
+            &*decisions,
+            &Instant::now,
+            &std::thread::sleep,
+        );
+        assert_eq!(
+            own,
+            Admission::Proceed,
+            "not refused by an answer about other files"
+        );
+        drop(release);
+        results_of(sending);
+    }
+
+    /// Found in review: a confirmed delete that panicked on its way to Dropbox stayed counted, so every
+    /// later deletion, of any size, took that confirmation without a question until the app restarted.
+    ///
+    /// Proof this test can fail: counting the send out after it returns instead of when it drops.
+    #[test]
+    fn a_confirmed_delete_that_panics_keeps_no_answer_open() {
+        let (guard, decisions) = decided(true);
+        let sender = guard.clone();
+        let crashed =
+            std::thread::spawn(move || send_confirmed(&sender, 1, || panic!("a worker panic")))
+                .join();
+        assert!(crashed.is_err());
+        std::thread::sleep(FAST.stream_gap * 3);
+
+        let fresh = burst_of(&guard, &decisions, 101..=132, 1, 100);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            decisions.holds.load(Ordering::SeqCst),
+            2,
+            "the new selection is asked about"
+        );
+        decisions.restore();
+        assert!(results(fresh).iter().all(|a| *a == Admission::Refuse));
+    }
+
+    /// Found in review: the tail of a confirmed selection can stay with Dropbox for minutes. A deletion of
+    /// something else made then took the confirmation, and its own deletes kept it open for good. Past
+    /// `stall` without a new item, the stream is over whatever is in flight.
+    ///
+    /// Proof this test can fail: dropping the `stall` bound lets the new selection through unasked.
+    #[test]
+    fn a_tail_still_in_flight_does_not_answer_a_deletion_made_after_the_stall() {
+        let (guard, decisions) = decided(true);
+        let (release, sending) = with_dropbox(&guard, 1..=30);
+        std::thread::sleep(FAST.stall + FAST.stream_gap * 2);
+
+        let fresh = burst_of(&guard, &decisions, 101..=132, 1, 100);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            decisions.holds.load(Ordering::SeqCst),
+            2,
+            "the new selection is asked about"
+        );
+        decisions.restore();
+        assert!(results(fresh).iter().all(|a| *a == Admission::Refuse));
+        drop(release);
+        results_of(sending);
+    }
+
+    /// Found in review: deletes of an earlier confirmation still on their way to Dropbox (its own slow
+    /// send, a retry) kept a later confirmation open after all of that one's own deletes had returned.
+    /// Each answer is carried by the deletes it let through, and a retry by none.
+    ///
+    /// Proof this test can fail: counting every delete in flight, whatever answer let it through.
+    #[test]
+    fn a_retry_of_an_earlier_answer_does_not_keep_a_later_one_open() {
+        let (guard, decisions) = decided(true);
+        // Item 7 of the first selection: Dropbox was busy, and the system sends it again.
+        assert_eq!(
+            send_confirmed(&guard, 7, || WriteOutcome::Retry),
+            WriteOutcome::Retry
+        );
+        let retry = guard.admit(
+            7,
+            1,
+            100,
+            &FAST,
+            &*decisions,
+            &Instant::now,
+            &std::thread::sleep,
+        );
+        assert_eq!(retry, Admission::ProceedConfirmed);
+        // Item 8 of the first selection is still with Dropbox, and so is 7's retry.
+        let (retry_release, retry_sending) = with_dropbox(&guard, [7, 8]);
+        std::thread::sleep(FAST.stall + FAST.stream_gap * 2);
+
+        // A second selection, held and confirmed; all of its deletes return.
+        let second = burst_of(&guard, &decisions, 201..=232, 1, 100);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(decisions.holds.load(Ordering::SeqCst), 2);
+        decisions.confirm();
+        assert!(results(second)
+            .iter()
+            .all(|a| *a == Admission::ProceedConfirmed));
+        let (release, sending) = with_dropbox(&guard, 201..=232);
+        drop(release);
+        results_of(sending);
+        std::thread::sleep(FAST.stream_gap * 3);
+
+        let third = burst_of(&guard, &decisions, 301..=332, 1, 100);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            decisions.holds.load(Ordering::SeqCst),
+            3,
+            "the third selection is asked about"
+        );
+        decisions.restore();
+        assert!(results(third).iter().all(|a| *a == Admission::Refuse));
+        drop(retry_release);
+        results_of(retry_sending);
+    }
+
+    /// Found in review: when the user answers after every waiting call gave up, the system sends the
+    /// burst again and its calls take the stored answer as retries. Those are the selection's own
+    /// deletes: while they are on their way, a pause of the lane does not ask about the rest again.
+    ///
+    /// Proof this test can fail: counting only the first call (the one that settled the answer).
+    #[test]
+    fn an_answer_given_after_the_calls_gave_up_is_carried_by_their_return() {
+        const LATE: DeletePolicy = DeletePolicy {
+            patience: Duration::from_millis(50),
+            ..FAST
+        };
+        let (guard, decisions) = pair();
+        let held: Vec<_> = (1..=32)
+            .map(|item| {
+                let (guard, decisions) = (guard.clone(), decisions.clone());
+                std::thread::spawn(move || {
+                    guard.admit(
+                        item,
+                        1,
+                        100,
+                        &LATE,
+                        &*decisions,
+                        &Instant::now,
+                        &std::thread::sleep,
+                    )
+                })
+            })
+            .collect();
+        assert!(results(held).iter().all(|a| *a == Admission::StillHeld));
+        decisions.confirm();
+
+        // The system sends the 32 again: the first settles the stored answer, the rest take it.
+        for item in 1..=32 {
+            let again = guard.admit(
+                item,
+                1,
+                100,
+                &LATE,
+                &*decisions,
+                &Instant::now,
+                &std::thread::sleep,
+            );
+            assert_eq!(again, Admission::ProceedConfirmed, "item {item}");
+        }
+        let (first, first_sending) = with_dropbox(&guard, [1]);
+        let (rest, rest_sending) = with_dropbox(&guard, 2..=32);
+        drop(first);
+        results_of(first_sending);
+        std::thread::sleep(LATE.stream_gap * 3);
+
+        let next = burst_of(&guard, &decisions, 33..=64, 1, 100);
+        assert!(results(next)
+            .iter()
+            .all(|a| *a == Admission::ProceedConfirmed));
+        assert_eq!(decisions.holds.load(Ordering::SeqCst), 1, "asked once");
+        drop(rest);
+        results_of(rest_sending);
+    }
+
+    /// Found in review: `stall` counted from the answer, so when the lane was busy as the user answered
+    /// (an upload holding it), the selection's first item came after `stall` and was asked about again.
+    /// The stream moves when one of the answer's deletes returns.
+    ///
+    /// Proof this test can fail: not moving the stream when a confirmed delete returns.
+    #[test]
+    fn a_lane_busy_when_the_user_answered_does_not_end_the_selection() {
+        let (guard, decisions) = decided(true);
+        let (release, sending) = with_dropbox(&guard, 1..=30);
+        std::thread::sleep(FAST.stall + FAST.stream_gap * 2);
+        release.send(()).unwrap();
+        while guard.lock().in_flight.len() == 30 {
+            std::thread::sleep(FAST.poll);
+        }
+
+        let next = burst_of(&guard, &decisions, 31..=62, 1, 100);
+        assert!(results(next)
+            .iter()
+            .all(|a| *a == Admission::ProceedConfirmed));
+        assert_eq!(decisions.holds.load(Ordering::SeqCst), 1, "asked once");
+        drop(release);
+        results_of(sending);
+    }
+
+    fn results_of<T>(handles: Vec<std::thread::JoinHandle<T>>) -> Vec<T> {
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
     }
 
     /// Measured live: after Restore files, deleting the same 50 files again was refused without a
@@ -2935,6 +3410,7 @@ mod tests {
     fn a_slow_confirmed_stream_keeps_its_answer() {
         const SLOW_STREAM: DeletePolicy = DeletePolicy {
             stream_gap: Duration::from_millis(600),
+            stall: Duration::from_secs(5),
             window: Duration::from_secs(3),
             ..FAST
         };
@@ -3261,5 +3737,93 @@ mod tests {
 
         assert_eq!(entry.tag, "file");
         assert_eq!(entry.id.as_deref(), Some("id:A"));
+    }
+
+    /// Captures what `f` logs (the same helper as `dropbox_transfer`'s tests).
+    fn captured_log(f: impl FnOnce()) -> String {
+        struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Shared(writer.clone()))
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        crate::dropbox_transfer::keep_tracing_dispatch_registry_multi();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = buf.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// The `path` field of the breaker's log line for `item`.
+    fn breaker_line(log: &str, item: i64) -> &str {
+        log.lines()
+            .find(|l| l.contains("reached the breaker") && l.contains(&format!("item_id={item} ")))
+            .unwrap_or_else(|| panic!("no breaker line for {item}: {log}"))
+    }
+
+    /// DBSYNC-127: each delete logs how the breaker answered it, and how long after the answer's stream
+    /// last moved it came. A confirmed selection held again then shows, in the log alone, whether a new
+    /// item came after the gap or only retries came.
+    ///
+    /// Proof this test can fail: logging the gap after the stream moved shows 0 for the straggler; a path
+    /// logged before `start_burst` calls the late item part of the old burst.
+    #[test]
+    fn the_breaker_logs_how_it_answered_each_delete() {
+        let (guard, decisions) = decided(true);
+        // Deletes of the selection on their way to Dropbox carry the answer, so the straggler takes it
+        // however slow the machine; once they return, the pause ends the stream.
+        let (release, sending) = with_dropbox(&guard, 1..=4);
+        guard.unfinished(5);
+        let admit = |item| {
+            guard.admit(
+                item,
+                1,
+                100,
+                &FAST,
+                &*decisions,
+                &Instant::now,
+                &std::thread::sleep,
+            )
+        };
+
+        let log = captured_log(|| {
+            admit(5);
+            admit(31);
+            drop(release);
+            results_of(sending);
+            std::thread::sleep(FAST.stream_gap * 3);
+            admit(32);
+        });
+
+        let retry = breaker_line(&log, 5);
+        assert!(
+            retry.contains("path=\"answered-retry\"") && retry.contains("pending=true"),
+            "{retry}"
+        );
+        let straggler = breaker_line(&log, 31);
+        assert!(
+            straggler.contains("path=\"rest-of-selection\""),
+            "{straggler}"
+        );
+        let late = breaker_line(&log, 32);
+        assert!(late.contains("path=\"new-burst\""), "{late}");
+        let gap: u128 = late
+            .split("since_stream_ms=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no gap: {late}"));
+        assert!(gap >= FAST.stream_gap.as_millis() * 3, "{gap} ms: {late}");
     }
 }

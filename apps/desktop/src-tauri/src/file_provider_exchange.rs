@@ -309,6 +309,8 @@ impl Exchange {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let read = fs::read(&path);
+            // When the extension wrote it: how long it waited for this host (DBSYNC-127).
+            let written = fs::metadata(&path).and_then(|m| m.modified()).ok();
             if let Err(e) = fs::remove_file(&path) {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     tracing::warn!(error = %e, "File Provider exchange: cannot take a request");
@@ -320,7 +322,12 @@ impl Exchange {
                 .and_then(|bytes| serde_json::from_slice::<Request>(&bytes).ok())
                 .filter(|r| r.version == EXCHANGE_VERSION);
             match (request, valid_id(&id)) {
-                (Some(request), true) => taken.push((id, Pending::Serve(request))),
+                (Some(request), true) => {
+                    if matches!(request.op, Op::Create | Op::Modify | Op::Delete) {
+                        log_taken(&request, written, SystemTime::now());
+                    }
+                    taken.push((id, Pending::Serve(request)))
+                }
                 // Someone is waiting for this id, so it gets an answer.
                 (None, true) => {
                     tracing::warn!("File Provider exchange: unreadable request");
@@ -901,7 +908,24 @@ impl Drop for AnswerGuard<'_> {
     }
 }
 
+/// A write as this host took it, and how long it had waited since the extension wrote it: a selection
+/// whose next delete arrives late may be late here or upstream (DBSYNC-127). Ids and timings only.
+fn log_taken(request: &Request, written: Option<SystemTime>, now: SystemTime) {
+    tracing::info!(
+        op = ?request.op,
+        item_id = request.item_id,
+        queued_ms = queued_ms(written, now),
+        "File Provider exchange: request taken"
+    );
+}
+
+/// How long a request waited, from its file's write time. `None` when there is no time to measure from.
+fn queued_ms(written: Option<SystemTime>, now: SystemTime) -> Option<u128> {
+    written.map(|at| now.duration_since(at).unwrap_or_default().as_millis())
+}
+
 fn handle(state: &AppState, exchange: &Exchange, id: &str, request: &Request) {
+    let started = Instant::now();
     let guard = AnswerGuard {
         exchange,
         id,
@@ -994,6 +1018,7 @@ fn handle(state: &AppState, exchange: &Exchange, id: &str, request: &Request) {
         op = ?request.op,
         item_id = request.item_id,
         outcome = outcome.label(),
+        elapsed_ms = started.elapsed().as_millis(),
         "File Provider exchange: request served"
     );
     if matches!(outcome, Outcome::Offline | Outcome::Auth) {
@@ -2326,5 +2351,87 @@ mod tests {
         assert_eq!(timer.remaining(start + RESOLVE_DELAY), Duration::ZERO);
 
         assert!(timer.note_answer(start + RESOLVE_DELAY));
+    }
+
+    /// Captures what `f` logs (the same helper as `dropbox_transfer`'s tests).
+    fn captured_log(f: impl FnOnce()) -> String {
+        struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Shared(writer.clone()))
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        crate::dropbox_transfer::keep_tracing_dispatch_registry_multi();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = buf.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// DBSYNC-127: a write logs how long it waited for this host, from when the extension wrote it, so a
+    /// confirmed selection held again can be told late here from late upstream. A fetch is not logged:
+    /// there are too many.
+    ///
+    /// Proof this test can fail: measuring from the moment it is taken logs about 0.
+    #[test]
+    fn a_taken_write_logs_how_long_it_waited() {
+        let w = world(b"hello");
+        let path = write_request(
+            &w,
+            &format!("{ID}.json"),
+            r#"{"version":1,"op":"delete","item_id":7,"base_version":""}"#,
+        );
+        let written = SystemTime::now() - Duration::from_secs(3);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(written)
+            .unwrap();
+        write_request(
+            &w,
+            "00000000-0000-0000-0000-000000000002.json",
+            r#"{"version":1,"item_id":8}"#,
+        );
+
+        let log = captured_log(|| {
+            w.exchange.take_pending().unwrap();
+        });
+
+        let taken: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("request taken"))
+            .collect();
+        assert_eq!(taken.len(), 1, "only the write: {log}");
+        let queued: u128 = taken[0]
+            .split("queued_ms=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no queued_ms: {log}"));
+        assert!((3000..10_000).contains(&queued), "{queued} ms: {log}");
+        assert!(taken[0].contains("item_id=7"), "{log}");
+    }
+
+    #[test]
+    fn a_request_without_a_write_time_has_no_wait() {
+        let now = SystemTime::now();
+        assert_eq!(queued_ms(None, now), None);
+        assert_eq!(
+            queued_ms(Some(now + Duration::from_secs(1)), now),
+            Some(0),
+            "a clock step back"
+        );
     }
 }

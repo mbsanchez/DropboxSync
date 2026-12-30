@@ -227,13 +227,20 @@ pub fn pick_sync_folder_dialog() -> Result<Option<String>, String> {
 /// declined in silence: measured live, "Confirm & resume" never reached the host.
 #[tauri::command]
 pub fn confirm_dialog(title: String, message: String) -> bool {
+    // DBSYNC-127: one click on "Confirm & resume" showed this dialog twice. Logged on open and on return,
+    // with the thread, so the log tells two calls from one call that showed two windows.
+    let thread = std::thread::current();
+    let thread = thread.name().unwrap_or("unnamed");
+    tracing::info!(title = %title, thread, "confirm dialog: shown");
     let answer = rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Warning)
         .set_title(&title)
         .set_description(&message)
         .set_buttons(rfd::MessageButtons::OkCancel)
         .show();
-    matches!(answer, rfd::MessageDialogResult::Ok)
+    let ok = matches!(answer, rfd::MessageDialogResult::Ok);
+    tracing::info!(title = %title, thread, ok, "confirm dialog: answered");
+    ok
 }
 
 /// Disconnects Dropbox and returns the app to a pre-onboarding state (DBSYNC-36).
@@ -632,6 +639,7 @@ pub fn get_sync_dashboard(state: tauri::State<AppState>) -> Result<SyncDashboard
 
     let mass_delete_paused = mass_delete_pause_active(state.inner())?;
     let mass_delete_restorable = crate::sync_pipeline::finder_question_on_screen(state.inner())?;
+    let mass_delete_answered = crate::sync_pipeline::mass_delete_answer_pending(state.inner())?;
 
     Ok(SyncDashboard {
         status,
@@ -639,6 +647,7 @@ pub fn get_sync_dashboard(state: tauri::State<AppState>) -> Result<SyncDashboard
         conflicts,
         mass_delete_paused,
         mass_delete_restorable,
+        mass_delete_answered,
         // A cosmetic field: a failed read must not fail the whole dashboard.
         cutover_notice: state
             .db
@@ -694,6 +703,7 @@ pub fn confirm_pending_deletions(
     finder: Option<bool>,
 ) -> Result<(), String> {
     // `finder`: the banner showed the Finder question. Absent, it showed the sync folder's.
+    tracing::info!(?finder, "mass deletion: confirmed in the app");
     crate::sync_pipeline::answer_mass_deletion(state.inner(), true, finder.unwrap_or(false))?;
     Ok(())
 }
@@ -702,6 +712,7 @@ pub fn confirm_pending_deletions(
 /// each was rejected, and restores the files.
 #[tauri::command]
 pub fn reject_pending_deletions(state: tauri::State<AppState>) -> Result<(), String> {
+    tracing::info!("mass deletion: refused in the app");
     crate::sync_pipeline::answer_mass_deletion(state.inner(), false, true)?;
     Ok(())
 }

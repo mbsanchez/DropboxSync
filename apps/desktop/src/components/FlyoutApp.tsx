@@ -6,6 +6,14 @@ import { useSyncDashboard } from "../hooks/useSyncDashboard";
 import { useTransferProgress } from "../hooks/useTransferProgress";
 import { usePlaceholderEvents } from "../hooks/usePlaceholderEvents";
 import { confirmAction } from "../confirm";
+import {
+  confirmStillHeld,
+  createHeldDeletionsAnswerer,
+  restoreStillHeld,
+  type HeldDeletionsResult,
+  type HeldDeletionsState,
+  type HeldDeletionsSteps,
+} from "../heldDeletions";
 import { formatBytes, formatSpeed } from "../format";
 import type { ActiveTransfer, ActivityEntry, SyncConflict, SyncJob, TriggerSyncResponse } from "../types";
 import "./FlyoutApp.css";
@@ -359,6 +367,7 @@ function FlyoutApp() {
     conflicts,
     massDeletePaused,
     massDeleteRestorable,
+    massDeleteAnswered,
     cutoverNotice,
     dismissCutoverNotice,
     refreshDashboardNow,
@@ -368,6 +377,8 @@ function FlyoutApp() {
     rejectPendingDeletions,
   } = useSyncDashboard(pushLog);
   const [confirmingDeletions, setConfirmingDeletions] = useState(false);
+  // DBSYNC-127: one question, one answer, whatever the clicks.
+  const [answerHeldDeletions] = useState(createHeldDeletionsAnswerer);
   // DBSYNC-68: optimistic "Sync Now" flag — flips the disabled/Syncing state
   // instantly on click, before the 400ms dashboard poll observes the real
   // `status.syncRunning`. Cleared as soon as the real flag catches up.
@@ -469,19 +480,45 @@ function FlyoutApp() {
 
   // DBSYNC-64: mass-delete circuit breaker paused sync. Nothing was deleted yet;
   // require an explicit confirm before letting the blocked batch proceed.
-  const onConfirmPendingDeletions = async () => {
-    const ok = await confirmAction(
-      "Confirm deletions",
-      "This will delete the blocked items from Dropbox (or locally). Only confirm if you intentionally deleted them. Continue?",
-    );
-    if (!ok) return;
+  // The button stays busy from the click until the pause is seen to clear (DBSYNC-127).
+  // `askable`: whether the dashboard still shows this button's question (`confirmStillHeld`,
+  // `restoreStillHeld`).
+  const answerBanner = async (
+    steps: Pick<HeldDeletionsSteps, "ask" | "answer">,
+    askable: (dashboard: HeldDeletionsState) => boolean,
+  ) => {
     setConfirmingDeletions(true);
+    let result: HeldDeletionsResult | undefined;
     try {
-      await confirmPendingDeletions(massDeleteRestorable);
+      result = await answerHeldDeletions({
+        ...steps,
+        stillHeld: async () => {
+          const dashboard = await refreshDashboardNow();
+          return dashboard ? askable(dashboard) : null;
+        },
+        sleep: (ms) => new Promise((resolve) => window.setTimeout(resolve, ms)),
+      });
     } finally {
-      setConfirmingDeletions(false);
+      // A click turned away while another is under way leaves the button to that one.
+      if (result !== "busy") setConfirmingDeletions(false);
     }
   };
+
+  const onConfirmPendingDeletions = () =>
+    answerBanner({
+      ask: () =>
+        confirmAction(
+          "Confirm deletions",
+          "This will delete the blocked items from Dropbox (or locally). Only confirm if you intentionally deleted them. Continue?",
+        ),
+      answer: () => confirmPendingDeletions(massDeleteRestorable),
+    }, confirmStillHeld);
+
+  const onRejectPendingDeletions = () =>
+    answerBanner({
+      ask: async () => true,
+      answer: rejectPendingDeletions,
+    }, restoreStillHeld);
 
   const handleNavClick = (item: Section) => {
     setSection(item);
@@ -601,24 +638,31 @@ function FlyoutApp() {
             <div className="mass-delete-banner-body">
               <h3>Sync paused — mass deletion blocked</h3>
               <p>{status.lastError || "A large batch of deletions looked suspicious, so nothing was deleted. Review, then confirm to proceed."}</p>
-              <p className="mass-delete-banner-note">Nothing has been deleted yet.</p>
+              {massDeleteAnswered ? (
+                // DBSYNC-127: answered, and waiting for the deletions to be sent again.
+                <p className="mass-delete-banner-note">Answer received. It applies when the deletions are sent again.</p>
+              ) : (
+                <p className="mass-delete-banner-note">Nothing has been deleted yet.</p>
+              )}
               <div className="mass-delete-banner-actions">
                 <button type="button" className="flyout-btn" onClick={() => void openSyncFolder()}>
                   Review deletions
                 </button>
-                <button
-                  type="button"
-                  className="flyout-btn mass-delete-confirm-btn"
-                  onClick={() => void onConfirmPendingDeletions()}
-                  disabled={confirmingDeletions}
-                >
-                  {confirmingDeletions ? "Confirming..." : "Confirm & resume"}
-                </button>
+                {!massDeleteAnswered && (
+                  <button
+                    type="button"
+                    className="flyout-btn mass-delete-confirm-btn"
+                    onClick={() => void onConfirmPendingDeletions()}
+                    disabled={confirmingDeletions}
+                  >
+                    {confirmingDeletions ? "Confirming..." : "Confirm & resume"}
+                  </button>
+                )}
                 {massDeleteRestorable && (
                   <button
                     type="button"
                     className="flyout-btn"
-                    onClick={() => void rejectPendingDeletions()}
+                    onClick={() => void onRejectPendingDeletions()}
                     disabled={confirmingDeletions}
                   >
                     Restore files
