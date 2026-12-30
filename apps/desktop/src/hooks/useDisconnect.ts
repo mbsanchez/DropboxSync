@@ -23,7 +23,8 @@ export function useDisconnect(
       pushLog(`Failed to disconnect: ${String(e)}`);
     } finally {
       // Refresh even on error so the UI reflects whatever the backend state ended
-      // up in (partial failures still clear enough state to fail authOk).
+      // up in. A failure before the session is dropped leaves the user signed in,
+      // so they can try again (DBSYNC-128); one after it leaves authOk=false.
       await refreshStartupRequirements();
       setDisconnecting(false);
     }
