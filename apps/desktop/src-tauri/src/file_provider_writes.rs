@@ -666,10 +666,7 @@ impl DeleteGuard {
                     arrived.log("answered-retry", &st);
                     // A call that gave up is the answer's own delete only while its stream is open: a
                     // retry after the stream ended must not reopen it when it returns (CTO review).
-                    let open = st
-                        .decided
-                        .filter(|d| t.saturating_duration_since(d.stream_from) <= policy.stall)
-                        .map(|d| d.burst);
+                    let open = open_stream(&st, t, policy);
                     return match st.gave_up.remove(&item_id) {
                         Some(burst) if open == Some(burst) => {
                             decided_answer(&mut st, item_id, burst, confirm)
@@ -700,15 +697,8 @@ impl DeleteGuard {
             }
             if !st.held {
                 let current = st.burst;
-                let carried = st.decided.is_some_and(|d| in_flight_for(&st, d.burst));
-                if let Some(d) = st.decided.as_mut() {
-                    // An answer is carried only by the deletes it let through on their way to Dropbox: a
-                    // refusal lets none through, and those of another answer, or retries, do not count.
-                    // Carried or not, a stream that stopped for `stall` is over.
-                    let gap = t.saturating_duration_since(d.stream_from);
-                    let rest_of_selection = d.burst == current
-                        && (gap <= policy.stream_gap || (carried && gap <= policy.stall));
-                    if rest_of_selection {
+                if open_stream(&st, t, policy) == Some(current) {
+                    if let Some(d) = st.decided.as_mut() {
                         d.stream_from = t;
                         let (burst, confirm) = (d.burst, d.confirm);
                         arrived.log("rest-of-selection", &st);
@@ -828,6 +818,18 @@ impl Drop for InFlight<'_> {
             d.stream_from = d.stream_from.max(Instant::now());
         }
     }
+}
+
+/// The burst whose answer's stream is still open at `t`: within `stream_gap` of its last move, or, while
+/// one of the deletes it let through is on its way to Dropbox, within `stall`. An answer is carried only
+/// by those deletes: a refusal lets none through, and those of another answer, or retries, do not count.
+/// Carried or not, a stream that stopped for `stall` is over. New items and the retries of calls that
+/// gave up are judged by this one rule.
+fn open_stream(st: &GuardState, t: Instant, policy: &DeletePolicy) -> Option<u64> {
+    let d = st.decided?;
+    let gap = t.saturating_duration_since(d.stream_from);
+    (gap <= policy.stream_gap || (in_flight_for(st, d.burst) && gap <= policy.stall))
+        .then_some(d.burst)
 }
 
 /// Whether a delete this confirmation let through is still on its way to Dropbox.
@@ -3145,6 +3147,22 @@ mod tests {
     /// Proof this test can fail: counting a gave-up retry for its answer whatever the stream's state.
     #[test]
     fn a_late_retry_of_a_call_that_gave_up_does_not_reopen_the_answer() {
+        late_retry_after(FAST.stall + FAST.stream_gap * 2);
+    }
+
+    /// Found in the delta review: the first gate accepted any gap up to `stall`, while a new item takes
+    /// that long a gap only with one of the answer's deletes in flight. A retry between the two, with
+    /// nothing in flight, still reopened the answer.
+    ///
+    /// Proof this test can fail: gating the retry on `gap <= stall` alone.
+    #[test]
+    fn a_retry_after_the_stream_gap_with_nothing_in_flight_does_not_reopen_the_answer() {
+        late_retry_after((FAST.stream_gap + FAST.stall) / 2);
+    }
+
+    /// 32 calls give up, the user confirms, item 1's retry settles the answer and returns, the stream
+    /// is left alone for `wait`, then item 2's retry comes back alone: a new selection after it is asked.
+    fn late_retry_after(wait: Duration) {
         const LATE: DeletePolicy = DeletePolicy {
             patience: Duration::from_millis(50),
             ..FAST
@@ -3185,7 +3203,7 @@ mod tests {
         let (first, first_sending) = with_dropbox(&guard, [1]);
         drop(first);
         results_of(first_sending);
-        std::thread::sleep(LATE.stall + LATE.stream_gap * 2);
+        std::thread::sleep(wait);
         assert!(guard.lock().in_flight.is_empty());
 
         // A late retry still takes its own answer, but returning does not reopen it.
