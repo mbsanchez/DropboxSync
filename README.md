@@ -113,8 +113,8 @@ updater and the job publishes only the draft release. Every tag build, configure
   Mac that read the earlier `latest.json` still downloads what it was offered. All tag runs share
   one concurrency group and GitHub cancels a pending run when another queues behind it: push
   release tags one at a time.
-- Only tag runs bake the `UPDATER_*` values in. A manual run builds without them, so its
-  downloadable artifact carries no token.
+- Only pushed tags bake the `UPDATER_*` values in and publish. A manual run, even on a tag,
+  builds without them, so its downloadable artifact carries no token.
 - **Family builds come from tag runs.** A local build with the `UPDATER_*` values in
   `apps/desktop/.env` compiles (one or two of them fails the build on purpose), but at the
   `Cargo.toml` version it never checks: `0.1.0` outranks every `0.1.0-beta.N`, so it would never

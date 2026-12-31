@@ -69,7 +69,7 @@ concurrency:
   # DBSYNC-39: every tag shares one group, so two releases never write `latest.json` at once and
   # the last to finish cannot be an older version. GitHub keeps only one pending run per group and
   # cancels the one before it, so push release tags one at a time.
-  group: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-tags' || format('release-{0}', github.ref) }}
+  group: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'release-tags' || format('release-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
@@ -93,8 +93,9 @@ jobs:
       # twice and nobody could confirm by eye that the two matched. Why the tree holds no literal
       # team id: see docs/adr/0005-macos-app-sandbox-app-group-and-signing.md.
       APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-      # DBSYNC-39: publish to the family channel only for a tag, and only where it is configured.
-      UPDATES_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.UPDATES_REPO_TOKEN != '' }}
+      # DBSYNC-39: publish to the family channel only for a pushed tag, and only where it is
+      # configured. A manual run is never a channel run, even when started on a tag.
+      UPDATES_CHANNEL: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.UPDATES_REPO_TOKEN != '' }}
       UPDATES_REPO: ${{ vars.UPDATES_REPO }}
 
     steps:
@@ -419,8 +420,15 @@ jobs:
           # What latest.json offers now, from the API rather than the cached raw URL. A lower version
           # is refused (a re-run of an older tag would take every Mac backwards); an equal one is a
           # re-run of this tag.
+          # Pinned to main, the branch UPDATER_ENDPOINT reads. Only a 404 means "no channel yet": any
+          # other failure stops here, instead of skipping these checks and failing at the PUT.
           SHA=""
-          if gh api "repos/$UPDATES_REPO/contents/latest.json" > "$OUT/current.json" 2>/dev/null; then
+          if ! gh api "repos/$UPDATES_REPO/contents/latest.json?ref=main" > "$OUT/current.json" 2> "$OUT/current.err"; then
+            if ! grep -q 'HTTP 404' "$OUT/current.err"; then
+              echo "::error::cannot read latest.json from $UPDATES_REPO: $(cat "$OUT/current.err")"
+              exit 1
+            fi
+          else
             SHA=$(jq -r .sha "$OUT/current.json")
             CURRENT=$(jq -r .content "$OUT/current.json" | base64 --decode | jq -r .version)
             node apps/desktop/scripts/updater-release.mjs not-older "$VERSION" "$CURRENT"
@@ -484,7 +492,7 @@ jobs:
 
           # latest.json last: a family Mac sees the new version only once its archive is in place.
           # The sha read above: if latest.json changed since, the PUT fails instead of overwriting.
-          PUT=(-X PUT "repos/$UPDATES_REPO/contents/latest.json"
+          PUT=(-X PUT "repos/$UPDATES_REPO/contents/latest.json" -f branch=main
                -f message="DropboxSync $VERSION" -f content="$(base64 < "$OUT/latest.json")")
           if [ -n "$SHA" ]; then PUT+=(-f sha="$SHA"); fi
           gh api "${PUT[@]}" --jq .commit.sha
