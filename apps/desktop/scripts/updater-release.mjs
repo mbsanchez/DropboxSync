@@ -9,6 +9,9 @@
  *       Fails unless `<signature-file>` (from `tauri signer sign`) is a valid signature of `<file>`
  *       by the key whose public half is `<pubkey>` (the `UPDATER_PUBKEY` value). Run before
  *       publishing: an update the installed copies cannot verify strands every one of them.
+ *   node updater-release.mjs not-older <version> <current>
+ *       Fails when `<version>` sorts below `<current>` (the version `latest.json` offers now). Equal
+ *       passes: that is a re-run of the same tag.
  *
  * The version matters more than it looks: the updater installs only a version strictly greater than
  * the running one, and `tauri.conf.json` pins `0.1.0`. Without the tag's version every build would be
@@ -40,6 +43,33 @@ export function versionFromTag(tag) {
     throw new Error(`release tag "${tag}" needs a dotted pre-release number, e.g. beta.3 not beta3`);
   }
   return m[1];
+}
+
+/**
+ * SemVer 2.0.0 precedence: -1, 0 or 1. Numeric identifiers compare as numbers, others as ASCII
+ * text, numeric below alphanumeric, and a release above its pre-releases. The same order the
+ * updater plugin uses to decide whether to offer an update.
+ */
+export function compareVersions(a, b) {
+  for (const v of [a, b]) if (!SEMVER.test(v ?? "")) throw new Error(`version "${v ?? ""}" is not semver`);
+  const split = (v) => {
+    const [core, ...pre] = v.split("-");
+    return { core: core.split(".").map(Number), pre: pre.length ? pre.join("-").split(".") : [] };
+  };
+  const x = split(a);
+  const y = split(b);
+  for (let i = 0; i < 3; i++) if (x.core[i] !== y.core[i]) return x.core[i] < y.core[i] ? -1 : 1;
+  if (!x.pre.length || !y.pre.length) return x.pre.length === y.pre.length ? 0 : x.pre.length ? -1 : 1;
+  const numeric = (id) => /^\d+$/.test(id);
+  for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+    const [p, q] = [x.pre[i], y.pre[i]];
+    if (p === undefined || q === undefined) return p === undefined ? -1 : 1;
+    if (p === q) continue;
+    if (numeric(p) && numeric(q)) return Number(p) < Number(q) ? -1 : 1;
+    if (numeric(p) !== numeric(q)) return numeric(p) ? -1 : 1;
+    return p < q ? -1 : 1;
+  }
+  return 0;
 }
 
 const b64 = (s) => Buffer.from(s, "base64");
@@ -107,8 +137,14 @@ function main(argv) {
       throw new Error(`${sigFile} is not a signature of ${file} by UPDATER_PUBKEY`);
     }
     process.stdout.write("signature: OK\n");
+  } else if (command === "not-older") {
+    const [version, current] = args;
+    if (compareVersions(version, current) < 0) {
+      throw new Error(`${version} is older than ${current}, which latest.json already offers`);
+    }
+    process.stdout.write(`order: ${version} >= ${current}\n`);
   } else {
-    throw new Error("usage: updater-release.mjs version <tag> | manifest <version> <sig-file> <url> [notes] | verify <pubkey> <file> <sig-file>");
+    throw new Error("usage: updater-release.mjs version <tag> | manifest <version> <sig-file> <url> [notes] | verify <pubkey> <file> <sig-file> | not-older <version> <current>");
   }
 }
 

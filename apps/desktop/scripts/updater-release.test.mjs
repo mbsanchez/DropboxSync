@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { manifest, signatureMatches, versionFromTag } from "./updater-release.mjs";
+import { compareVersions, manifest, signatureMatches, versionFromTag } from "./updater-release.mjs";
 
 const script = join(dirname(fileURLToPath(import.meta.url)), "updater-release.mjs");
 
@@ -94,4 +94,27 @@ test("the verify command fails on a wrong key", () => {
   const run = (key) => execFileSync("node", [script, "verify", key, join(dir, "data.txt"), join(dir, "data.txt.sig")], { encoding: "utf8", stdio: "pipe" });
   assert.equal(run(PUB), "signature: OK\n");
   assert.throws(() => run(OTHER));
+});
+
+test("versions sort by SemVer precedence, as the updater compares them", () => {
+  // Each one is lower than the next (the SemVer 2.0.0 spec example, plus the cases this repo uses).
+  const ordered = [
+    "0.1.0-alpha", "0.1.0-alpha.1", "0.1.0-alpha.beta", "0.1.0-beta", "0.1.0-beta.2",
+    "0.1.0-beta.9", "0.1.0-beta.10", "0.1.0-beta.11", "0.1.0-rc.1", "0.1.0", "0.1.1", "0.2.0", "1.0.0",
+  ];
+  for (let i = 0; i < ordered.length; i++) {
+    assert.equal(compareVersions(ordered[i], ordered[i]), 0, ordered[i]);
+    for (let j = i + 1; j < ordered.length; j++) {
+      assert.equal(compareVersions(ordered[i], ordered[j]), -1, `${ordered[i]} < ${ordered[j]}`);
+      assert.equal(compareVersions(ordered[j], ordered[i]), 1, `${ordered[j]} > ${ordered[i]}`);
+    }
+  }
+  assert.throws(() => compareVersions("0.1.0", "beta"), /not semver/);
+});
+
+test("not-older refuses to move latest.json backwards and lets a re-run through", () => {
+  const run = (...args) => execFileSync("node", [script, "not-older", ...args], { stdio: "pipe" }).toString();
+  assert.match(run("0.1.0-beta.4", "0.1.0-beta.3"), />=/);
+  assert.match(run("0.1.0-beta.3", "0.1.0-beta.3"), />=/);
+  assert.throws(() => run("0.1.0-beta.3", "0.1.0-beta.4"), /older than/);
 });

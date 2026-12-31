@@ -181,7 +181,8 @@ impl UpdaterConfig {
             return None;
         }
         let (endpoint, token, pubkey) = (endpoint?, token?, pubkey?);
-        // Neither error names the value: the endpoint is not secret, but it names the channel.
+        // The endpoint is not secret (without the token it answers 404, and the release job prints
+        // it), but an error naming it would add nothing the build log does not already say.
         let endpoint = match url::Url::parse(endpoint) {
             Ok(url) if url.scheme() == "https" => url,
             _ => {
@@ -224,9 +225,7 @@ fn has_release_version(app_version: &str, crate_version: &str) -> bool {
     app_version != crate_version
 }
 
-/// Takes the sync gate for the install, so no delta starts while the app downloads and is then
-/// cut by the relaunch (`remote_longpoll::apply_and_drain` takes this gate on macOS too, and backs
-/// off while it is held). `false` when a sync holds it.
+/// Takes the sync gate for the install (see [`run_install`]). `false` when a sync holds it.
 fn claim_sync_gate(sync_running: &AtomicBool) -> bool {
     sync_running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -362,6 +361,71 @@ fn offer(app: &AppHandle, state: &UpdaterState, version: &str) {
     );
 }
 
+/// The sync gate and the `installing` flag, held for one install. Dropping it clears both, so an
+/// install that fails, returns early or panics (the plugin unwraps on our thread) never leaves sync
+/// stopped for the rest of the process. [`InstallClaim::keep`] is for the relaunch only.
+struct InstallClaim<'a> {
+    gate: &'a AtomicBool,
+    installing: &'a AtomicBool,
+}
+
+impl InstallClaim<'_> {
+    /// Keeps both held: the process is about to end, and the new one starts with them clear.
+    fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for InstallClaim<'_> {
+    fn drop(&mut self) {
+        self.gate.store(false, Ordering::Release);
+        self.installing.store(false, Ordering::Release);
+    }
+}
+
+/// What one press of the tray item came to.
+#[derive(Debug, PartialEq, Eq)]
+enum InstallOutcome {
+    /// An install is already running; this press does nothing.
+    AlreadyInstalling,
+    /// A sync holds the gate; nothing was downloaded.
+    SyncBusy,
+    /// Installed. The gate is still held, and the caller relaunches.
+    Installed,
+    /// The channel no longer offers an update.
+    Gone,
+    Failed(String),
+}
+
+/// Runs `install` with the sync gate held, so no delta starts while the app downloads and is then
+/// cut by the relaunch (`remote_longpoll::apply_and_drain` takes this gate on macOS too, and backs
+/// off while it is held). The gate stays held only on [`InstallOutcome::Installed`].
+fn run_install(
+    sync_running: &AtomicBool,
+    installing: &AtomicBool,
+    install: impl FnOnce() -> Result<bool, String>,
+) -> InstallOutcome {
+    if installing.swap(true, Ordering::AcqRel) {
+        return InstallOutcome::AlreadyInstalling;
+    }
+    if !claim_sync_gate(sync_running) {
+        installing.store(false, Ordering::Release);
+        return InstallOutcome::SyncBusy;
+    }
+    let claim = InstallClaim {
+        gate: sync_running,
+        installing,
+    };
+    match install() {
+        Ok(true) => {
+            claim.keep();
+            InstallOutcome::Installed
+        }
+        Ok(false) => InstallOutcome::Gone,
+        Err(e) => InstallOutcome::Failed(e),
+    }
+}
+
 /// The tray item: install the offered update and relaunch. Off the menu-event thread.
 pub(crate) fn install_from_menu(app: &AppHandle) {
     let app = app.clone();
@@ -372,27 +436,20 @@ pub(crate) fn install_from_menu(app: &AppHandle) {
         ) else {
             return;
         };
-        if state.installing.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let gate = &app_state.sync_running;
-        if !claim_sync_gate(gate) {
-            crate::sharing::notify(
+        let outcome = run_install(&app_state.sync_running, &state.installing, || {
+            tauri::async_runtime::block_on(download_and_install(&app, &state.config))
+        });
+        match outcome {
+            InstallOutcome::AlreadyInstalling => {}
+            InstallOutcome::SyncBusy => crate::sharing::notify(
                 "DropboxSync update",
                 "Dropbox is syncing a change. Choose the update again in a moment.",
-            );
-            state.installing.store(false, Ordering::Release);
-            return;
-        }
-        let result = tauri::async_runtime::block_on(download_and_install(&app, &state.config));
-        if let Ok(true) = result {
-            // The gate stays held: the process ends here, and the new one starts with it clear.
-            tracing::info!("updater: installed, relaunching");
-            app.restart();
-        }
-        gate.store(false, Ordering::Release);
-        match result {
-            Ok(_) => {
+            ),
+            InstallOutcome::Installed => {
+                tracing::info!("updater: installed, relaunching");
+                app.restart();
+            }
+            InstallOutcome::Gone => {
                 tracing::info!("updater: the offered update is no longer available");
                 if let Some((_, item)) =
                     state.offer.lock().unwrap_or_else(|p| p.into_inner()).take()
@@ -402,7 +459,7 @@ pub(crate) fn install_from_menu(app: &AppHandle) {
                     }
                 }
             }
-            Err(e) => {
+            InstallOutcome::Failed(e) => {
                 tracing::warn!(error = %e, "updater: install failed");
                 crate::sharing::notify(
                     "DropboxSync update failed",
@@ -410,7 +467,6 @@ pub(crate) fn install_from_menu(app: &AppHandle) {
                 );
             }
         }
-        state.installing.store(false, Ordering::Release);
     });
 }
 
@@ -557,6 +613,91 @@ mod tests {
             "the gate is held by the install"
         );
         assert!(!claim_sync_gate(&gate), "a held gate is not taken twice");
+    }
+
+    fn flags() -> (AtomicBool, AtomicBool) {
+        (AtomicBool::new(false), AtomicBool::new(false))
+    }
+
+    #[test]
+    fn an_installed_update_keeps_the_gate_until_the_relaunch() {
+        let (gate, installing) = flags();
+        let outcome = run_install(&gate, &installing, || {
+            assert!(
+                gate.load(Ordering::Acquire),
+                "the download runs with the gate held"
+            );
+            Ok(true)
+        });
+        assert_eq!(outcome, InstallOutcome::Installed);
+        assert!(
+            gate.load(Ordering::Acquire),
+            "no delta may start before the relaunch"
+        );
+        assert!(installing.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn an_install_that_does_not_relaunch_gives_the_gate_back() {
+        for (result, expected) in [
+            (Ok(false), InstallOutcome::Gone),
+            (
+                Err("boom".to_string()),
+                InstallOutcome::Failed("boom".to_string()),
+            ),
+        ] {
+            let (gate, installing) = flags();
+            let outcome = run_install(&gate, &installing, || {
+                assert!(
+                    gate.load(Ordering::Acquire),
+                    "the download runs with the gate held"
+                );
+                result
+            });
+            assert_eq!(outcome, expected);
+            assert!(!gate.load(Ordering::Acquire), "sync resumes");
+            assert!(
+                !installing.load(Ordering::Acquire),
+                "the item can be chosen again"
+            );
+        }
+    }
+
+    #[test]
+    fn a_panicking_install_gives_the_gate_back() {
+        let (gate, installing) = flags();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_install(&gate, &installing, || panic!("the plugin unwrapped"))
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            !gate.load(Ordering::Acquire),
+            "sync is not stopped for good"
+        );
+        assert!(!installing.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_running_sync_stops_the_install_before_any_download() {
+        let (gate, installing) = flags();
+        gate.store(true, Ordering::Release);
+        let outcome = run_install(&gate, &installing, || panic!("must not download"));
+        assert_eq!(outcome, InstallOutcome::SyncBusy);
+        assert!(gate.load(Ordering::Acquire), "the sync keeps its gate");
+        assert!(!installing.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_second_press_during_an_install_does_nothing() {
+        let (gate, installing) = flags();
+        installing.store(true, Ordering::Release);
+        let outcome = run_install(&gate, &installing, || panic!("must not download"));
+        assert_eq!(outcome, InstallOutcome::AlreadyInstalling);
+        assert!(!gate.load(Ordering::Acquire), "the gate was not taken");
+        assert!(
+            installing.load(Ordering::Acquire),
+            "the running install keeps its flag"
+        );
     }
 
     #[test]

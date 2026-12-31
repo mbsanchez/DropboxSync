@@ -66,7 +66,10 @@ permissions:
 concurrency:
   # Never cancel a release in flight: a half-finished run can leave a notarization submitted
   # with nothing stapled, and the tag would look released when it is not.
-  group: release-${{ github.ref }}
+  # DBSYNC-39: every tag shares one group, so two releases never write `latest.json` at once and
+  # the last to finish cannot be an older version. GitHub keeps only one pending run per group and
+  # cancels the one before it, so push release tags one at a time.
+  group: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-tags' || format('release-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
@@ -385,8 +388,10 @@ jobs:
           GH_TOKEN: ${{ secrets.UPDATES_REPO_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # Only checked here, never printed: the app was built with these, and a release without
-          # them would be an app that can never update again, installed on every family Mac.
+          # Checked here: the app was built with these, and a release without them would be an app
+          # that can never update again, installed on every family Mac. The endpoint and the
+          # repository name are not secret (without the token the channel answers 404) and appear in
+          # this public log; only the tokens and the key are masked.
           UPDATER_ENDPOINT: ${{ vars.UPDATER_ENDPOINT }}
           UPDATER_PUBKEY: ${{ vars.UPDATER_PUBKEY }}
           UPDATER_GITHUB_TOKEN: ${{ secrets.UPDATER_GITHUB_TOKEN }}
@@ -399,11 +404,40 @@ jobs:
               exit 1
             fi
           done
+          # The app reads the channel at UPDATER_ENDPOINT and this step writes it in UPDATES_REPO: if
+          # the two disagree, every copy built from here on reads a channel that never changes.
+          WANT="https://raw.githubusercontent.com/$UPDATES_REPO/main/latest.json"
+          if [ "$UPDATER_ENDPOINT" != "$WANT" ]; then
+            echo "::error::UPDATER_ENDPOINT is $UPDATER_ENDPOINT, but this step publishes to $WANT"
+            exit 1
+          fi
           BUNDLE=apps/desktop/src-tauri/target/release/bundle
           VERSION=$(node apps/desktop/scripts/updater-release.mjs version "$GITHUB_REF_NAME")
           OUT="$RUNNER_TEMP/updater"
           mkdir -p "$OUT/check"
-          NAME=DropboxSyncDesktop.app.tar.gz
+
+          # What latest.json offers now, from the API rather than the cached raw URL. A lower version
+          # is refused (a re-run of an older tag would take every Mac backwards); an equal one is a
+          # re-run of this tag.
+          SHA=""
+          if gh api "repos/$UPDATES_REPO/contents/latest.json" > "$OUT/current.json" 2>/dev/null; then
+            SHA=$(jq -r .sha "$OUT/current.json")
+            CURRENT=$(jq -r .content "$OUT/current.json" | base64 --decode | jq -r .version)
+            node apps/desktop/scripts/updater-release.mjs not-older "$VERSION" "$CURRENT"
+            # The read token baked into every copy must still read the channel. If it has expired or
+            # lost access, no copy will see this release, and the fix can only arrive as an update.
+            CODE=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $UPDATER_GITHUB_TOKEN" -H "Accept: application/json" \
+              "$UPDATER_ENDPOINT")
+            if [ "$CODE" != 200 ]; then
+              echo "::error::UPDATER_GITHUB_TOKEN cannot read $UPDATER_ENDPOINT (HTTP $CODE)"
+              exit 1
+            fi
+          fi
+
+          # A new name on every run: a re-run never replaces the archive latest.json points to now,
+          # so a Mac that read the old latest.json still downloads what it was offered.
+          NAME="DropboxSyncDesktop-$VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.app.tar.gz"
           TARBALL="$OUT/$NAME"
 
           # The plugin drops the archive's first path component, so the .app is the root entry.
@@ -422,12 +456,12 @@ jobs:
           # The key the installed copies hold must accept this signature, or no copy ever updates again.
           node apps/desktop/scripts/updater-release.mjs verify "$UPDATER_PUBKEY" "$TARBALL" "$TARBALL.sig"
 
-          # A re-run of the same tag replaces the archive instead of failing on the existing release.
+          # A re-run of the same tag adds its archive to the existing release.
           if ! gh release view "$GITHUB_REF_NAME" -R "$UPDATES_REPO" >/dev/null 2>&1; then
             gh release create "$GITHUB_REF_NAME" -R "$UPDATES_REPO" \
               --title "$GITHUB_REF_NAME" --notes "DropboxSync $VERSION"
           fi
-          gh release upload "$GITHUB_REF_NAME" -R "$UPDATES_REPO" --clobber "$TARBALL"
+          gh release upload "$GITHUB_REF_NAME" -R "$UPDATES_REPO" "$TARBALL"
           ASSET_ID=$(gh api "repos/$UPDATES_REPO/releases/tags/$GITHUB_REF_NAME" \
             --jq ".assets[] | select(.name == \"$NAME\") | .id")
           if [ -z "$ASSET_ID" ]; then
@@ -436,17 +470,23 @@ jobs:
           fi
 
           # Release assets of a private repository download through the API with the token and
-          # `Accept: application/octet-stream`, the header the plugin sends on download (#278).
+          # `Accept: application/octet-stream`, the header the plugin sends on download (#278). The
+          # same request with the read token the app holds must give back this exact archive.
+          ASSET_URL="https://api.github.com/repos/$UPDATES_REPO/releases/assets/$ASSET_ID"
+          curl -sSfL -H "Authorization: Bearer $UPDATER_GITHUB_TOKEN" \
+            -H "Accept: application/octet-stream" -o "$OUT/fetched.tar.gz" "$ASSET_URL"
+          if ! cmp -s "$TARBALL" "$OUT/fetched.tar.gz"; then
+            echo "::error::the archive downloaded with UPDATER_GITHUB_TOKEN is not the one uploaded"
+            exit 1
+          fi
           node apps/desktop/scripts/updater-release.mjs manifest "$VERSION" "$TARBALL.sig" \
-            "https://api.github.com/repos/$UPDATES_REPO/releases/assets/$ASSET_ID" \
-            "DropboxSync $VERSION" > "$OUT/latest.json"
+            "$ASSET_URL" "DropboxSync $VERSION" > "$OUT/latest.json"
 
           # latest.json last: a family Mac sees the new version only once its archive is in place.
+          # The sha read above: if latest.json changed since, the PUT fails instead of overwriting.
           PUT=(-X PUT "repos/$UPDATES_REPO/contents/latest.json"
                -f message="DropboxSync $VERSION" -f content="$(base64 < "$OUT/latest.json")")
-          if SHA=$(gh api "repos/$UPDATES_REPO/contents/latest.json" --jq .sha 2>/dev/null); then
-            PUT+=(-f sha="$SHA")
-          fi
+          if [ -n "$SHA" ]; then PUT+=(-f sha="$SHA"); fi
           gh api "${PUT[@]}" --jq .commit.sha
 
       - name: Upload artifacts for a manual run
