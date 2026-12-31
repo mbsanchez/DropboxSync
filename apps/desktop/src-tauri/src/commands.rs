@@ -272,14 +272,12 @@ pub fn disconnect_dropbox(state: tauri::State<AppState>) -> Result<(), String> {
 ///    but the user is still signed in with Dropbox in Finder, and the projection reseeds.
 /// 3. `forget_session`: revoke, then the in-memory cache, then the keychain. Revoke comes first
 ///    because it needs a still-valid token.
-/// 4. The delta cursor again, the sync folder and the engine's tracked path. By now the breadcrumb
-///    is gone, so if these fail the next launch still removes the domain.
+/// 4. The sync folder and the engine's tracked path. By now the breadcrumb is gone, so if these
+///    fail the next launch still removes the domain.
 ///
 /// The token stays valid from step 1 to the revoke in step 3, so the remote loop can find no cursor
-/// in that window and seed one again; step 4 deletes it. A listing that lands after step 4 can still
-/// leave one behind, which does no harm: on macOS the next *Start* turns on an empty projection,
-/// beside which the cursor is not used (`usable_delta_cursor`), and on Windows choosing a folder
-/// resets the sync state.
+/// in that window and seed one again, and that cursor outlives sign-out. It is never used: the
+/// remote loop needs a session, and signing in blanks the cursor (`complete_oauth_internal`).
 ///
 /// The reverse order (session first) made a failed reset return with no session and the breadcrumb
 /// still set: every launch added the domain back and onboarding never offered *Start* again.
@@ -293,9 +291,6 @@ pub(crate) fn disconnect_with(
     })?;
     leave_finder()?;
     forget_session(state);
-    state
-        .db
-        .delete_app_config(crate::remote_index::REMOTE_DELTA_CURSOR_KEY)?;
     state.db.clear_sync_folder()?;
 
     let mut engine = state
@@ -1303,11 +1298,10 @@ mod tests {
     }
 
     /// DBSYNC-128: a sign-out that succeeds drops the session once and leaves nothing that would keep
-    /// Dropbox in Finder or stop onboarding from offering *Start*, including a delta cursor a seed
-    /// wrote back while the token was still valid.
+    /// Dropbox in Finder or stop onboarding from offering *Start*.
     ///
-    /// Goes through `disconnect_with`: the real session step reaches the keychain and the real
-    /// `disable` spawns the removal onto the panicking test domain.
+    /// Goes through `disconnect_with` with stand-ins, because the real session step reaches the
+    /// keychain and the real `disable` spawns the domain removal onto a thread.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_complete_sign_out_leaves_finder_and_the_session() {
@@ -1320,9 +1314,6 @@ mod tests {
             &state,
             |s| {
                 forgot += 1;
-                // A seed that listed before the revoke lands now.
-                s.db.set_app_config(crate::remote_index::REMOTE_DELTA_CURSOR_KEY, "reseeded")
-                    .unwrap();
                 *s.token_cache.lock().unwrap() = None;
             },
             || crate::file_provider::mark_left(&db),
@@ -1342,7 +1333,95 @@ mod tests {
             db.get_app_config(crate::remote_index::REMOTE_DELTA_CURSOR_KEY)
                 .unwrap(),
             None,
-            "the cursor written back during sign-out is gone"
+            "the reset removed the cursor"
+        );
+    }
+}
+
+/// DBSYNC-128 on every platform, Windows included: `commands::tests` needs the tauri `test` feature,
+/// whose test binary does not start on Windows, but `disconnect_with` needs no Tauri at all.
+#[cfg(test)]
+mod sign_out_tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use crate::state::AppState;
+    use crate::storage::db::Db;
+
+    /// A signed-in user with a sync folder, an index, a delta cursor and a cached session.
+    fn signed_in(dir: &tempfile::TempDir) -> AppState {
+        let db = Arc::new(Db::new_at(&dir.path().join("app.db")).expect("db"));
+        db.set_sync_folder("/Users/me/DropboxSync").unwrap();
+        db.upsert_local_file("a.txt", "H", 1, 0).unwrap();
+        db.upsert_known_folder("sub").unwrap();
+        db.set_app_config(crate::remote_index::REMOTE_DELTA_CURSOR_KEY, "cursor-1")
+            .unwrap();
+        AppState {
+            secure_store: crate::storage::secure_store::SecureStore::new(),
+            db,
+            sync_engine: Arc::new(Mutex::new(crate::sync::engine::SyncEngine::new())),
+            token_cache: Arc::new(Mutex::new(Some(
+                crate::storage::secure_store::TokenSession {
+                    access_token: zeroize::Zeroizing::new("token".into()),
+                    refresh_token: None,
+                    expires_at: None,
+                },
+            ))),
+            scheduler_started: Arc::new(Mutex::new(false)),
+            oauth_listener: Arc::new(Mutex::new(None)),
+            sync_running: Arc::new(AtomicBool::new(false)),
+            token_refresh_lock: Arc::new(Mutex::new(())),
+            http_client: crate::state::build_http_client(),
+        }
+    }
+
+    /// A reset that fails partway leaves the user signed in with the folder and index as they were,
+    /// and says so. The lever is the one in `commands::tests`: it aborts the `known_folders` delete
+    /// only once `local_file_index` is already empty, installed through a second connection.
+    ///
+    /// Proof it can fail: moving the reset after `forget_session`, or ignoring its error, calls the
+    /// session step; dropping the message mapping loses "still signed in".
+    #[test]
+    fn a_failed_reset_keeps_the_session_folder_and_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = signed_in(&dir);
+        rusqlite::Connection::open(dir.path().join("app.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_reset BEFORE DELETE ON known_folders BEGIN \
+                   SELECT RAISE(ABORT, 'reset fails partway') \
+                   WHERE (SELECT COUNT(*) FROM local_file_index) = 0; \
+                 END",
+            )
+            .expect("install the lever");
+        let mut forgot = false;
+
+        let error = super::disconnect_with(&state, |_| forgot = true, || Ok(()))
+            .expect_err("the reset fails");
+
+        assert!(error.contains("reset fails partway"), "{error}");
+        assert!(error.contains("still signed in"), "{error}");
+        assert!(
+            !forgot,
+            "the session must not be dropped when the reset failed"
+        );
+        assert!(state.token_cache.lock().unwrap().is_some());
+        assert_eq!(
+            state.db.get_sync_folder().unwrap().as_deref(),
+            Some("/Users/me/DropboxSync")
+        );
+        assert_eq!(
+            state.db.list_local_files().unwrap().len(),
+            1,
+            "the reset rolled back"
+        );
+        assert_eq!(
+            state
+                .db
+                .get_app_config(crate::remote_index::REMOTE_DELTA_CURSOR_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("cursor-1")
         );
     }
 }
