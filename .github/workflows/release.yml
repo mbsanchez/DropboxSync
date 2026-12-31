@@ -66,7 +66,7 @@ permissions:
 concurrency:
   # Never cancel a release in flight: a half-finished run can leave a notarization submitted
   # with nothing stapled, and the tag would look released when it is not.
-  # DBSYNC-39: every tag shares one group, so two releases never write `latest.json` at once and
+  # DBSYNC-39: every pushed tag shares one group, so two releases never write `latest.json` at once and
   # the last to finish cannot be an older version. GitHub keeps only one pending run per group and
   # cancels the one before it, so push release tags one at a time.
   group: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'release-tags' || format('release-{0}', github.ref) }}
@@ -364,7 +364,10 @@ jobs:
             "$RUNNER_TEMP/DropboxSyncDesktop-macos-arm64.zip"
 
       - name: Publish the GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
+        # A pushed tag only (DBSYNC-39): a manual run, even on a tag, builds without the updater, so
+        # its draft could be published as that tag's release and install a copy that never updates.
+        # It leaves an artifact instead.
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -498,7 +501,7 @@ jobs:
           gh api "${PUT[@]}" --jq .commit.sha
 
       - name: Upload artifacts for a manual run
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        if: ${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@v4
         with:
           name: macos-release-artifacts
