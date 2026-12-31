@@ -264,14 +264,22 @@ pub fn disconnect_dropbox(state: tauri::State<AppState>) -> Result<(), String> {
 /// only after them:
 ///
 /// 1. `reset_sync_state`, one transaction. If it fails it rolls back: nothing changed, the user is
-///    still signed in and Dropbox is still in Finder.
+///    still signed in and Dropbox is still in Finder. A reset that keeps failing (a full disk, a
+///    broken database) therefore blocks sign-out, revoke included, until it succeeds: the price of
+///    never leaving Dropbox in Finder with no session.
 /// 2. `leave_finder` (macOS: [`crate::file_provider::disable`]). It fails only when the breadcrumb
 ///    cannot be deleted, and the breadcrumb is what keeps the domain. The index is already reset,
 ///    but the user is still signed in with Dropbox in Finder, and the projection reseeds.
 /// 3. `forget_session`: revoke, then the in-memory cache, then the keychain. Revoke comes first
 ///    because it needs a still-valid token.
-/// 4. The sync folder and the engine's tracked path. By now the breadcrumb is gone, so if these fail
-///    the next launch still removes the domain.
+/// 4. The delta cursor again, the sync folder and the engine's tracked path. By now the breadcrumb
+///    is gone, so if these fail the next launch still removes the domain.
+///
+/// The token stays valid from step 1 to the revoke in step 3, so the remote loop can find no cursor
+/// in that window and seed one again; step 4 deletes it. A listing that lands after step 4 can still
+/// leave one behind, which does no harm: on macOS the next *Start* turns on an empty projection,
+/// beside which the cursor is not used (`usable_delta_cursor`), and on Windows choosing a folder
+/// resets the sync state.
 ///
 /// The reverse order (session first) made a failed reset return with no session and the breadcrumb
 /// still set: every launch added the domain back and onboarding never offered *Start* again.
@@ -280,9 +288,14 @@ pub(crate) fn disconnect_with(
     forget_session: impl FnOnce(&AppState),
     leave_finder: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    state.db.reset_sync_state()?;
+    state.db.reset_sync_state().map_err(|e| {
+        format!("Sign-out could not reset the local sync data, so you are still signed in: {e}")
+    })?;
     leave_finder()?;
     forget_session(state);
+    state
+        .db
+        .delete_app_config(crate::remote_index::REMOTE_DELTA_CURSOR_KEY)?;
     state.db.clear_sync_folder()?;
 
     let mut engine = state
@@ -977,7 +990,8 @@ mod tests {
             .manage(state)
             .invoke_handler(tauri::generate_handler![
                 super::get_selective_sync_filters,
-                super::set_selective_sync_filters
+                super::set_selective_sync_filters,
+                super::disconnect_dropbox
             ])
             .build(mock_context(noop_assets()))
             .expect("mock app");
@@ -1135,8 +1149,9 @@ mod tests {
     }
 
     /// DBSYNC-128: a signed-in user with Dropbox in Finder, reached through the same calls the app
-    /// makes: *Start* sets the breadcrumb, the domain's folder is recorded, the index and the delta
-    /// cursor hold something, and the session is cached.
+    /// makes: *Start* sets the breadcrumb and turns the projection on, the domain's folder is
+    /// recorded, a seed populates the projection and stores the delta cursor, the index holds a
+    /// file and a folder, and the session is cached.
     #[cfg(target_os = "macos")]
     fn signed_in_with_dropbox_in_finder(db: &crate::storage::db::Db, state: &AppState) {
         crate::file_provider::mark_started(db).unwrap();
@@ -1145,9 +1160,33 @@ mod tests {
             "/Users/me/Library/CloudStorage/x",
         )
         .unwrap();
+        let listing = crate::models::DropboxEntry {
+            tag: "file".into(),
+            path_display: Some("/a.txt".into()),
+            path_lower: Some("/a.txt".into()),
+            content_hash: Some("H".into()),
+            rev: Some("r1".into()),
+            server_modified: Some("2026-12-30T10:00:00Z".into()),
+            size: Some(1),
+            id: Some("id:a".into()),
+        };
+        let projected = crate::storage::db::projection::ProjectedEntry::from_entry(&listing)
+            .into_iter()
+            .collect();
+        crate::remote_index::finish_seed(
+            state,
+            &std::collections::HashMap::new(),
+            "cursor-1",
+            Some(projected),
+        )
+        .unwrap();
+        assert!(
+            db.projection_holds_anything().unwrap(),
+            "the seed populated the projection"
+        );
         db.upsert_local_file("a.txt", "H", 1, 0).unwrap();
-        db.set_app_config("remote_delta_cursor", "cursor-1")
-            .unwrap();
+        // A row trigger fires per deleted row: the reset lever below needs a folder to abort on.
+        db.upsert_known_folder("sub").unwrap();
         *state.token_cache.lock().unwrap() = Some(crate::storage::secure_store::TokenSession {
             access_token: zeroize::Zeroizing::new("token".into()),
             refresh_token: None,
@@ -1165,13 +1204,20 @@ mod tests {
             .expect("install the lever");
     }
 
-    /// The user is still signed in, with Dropbox in Finder, and nothing the reset touched changed.
+    /// The real `disconnect_dropbox`, over IPC. Its session step reaches the keychain, which panics
+    /// under test, so a failure test that gets past the local steps fails loudly instead of passing.
     #[cfg(target_os = "macos")]
-    fn assert_still_signed_in(db: &crate::storage::db::Db, state: &AppState, forgot: bool) {
-        assert!(
-            !forgot,
-            "the session must not be dropped when a local step failed"
-        );
+    fn sign_out(app: &tauri::App<tauri::test::MockRuntime>) -> String {
+        invoke(app, "disconnect_dropbox", serde_json::json!({}))
+            .expect_err("sign-out must fail here")
+            .as_str()
+            .expect("the error is a string")
+            .to_string()
+    }
+
+    /// The user is still signed in, with Dropbox in Finder.
+    #[cfg(target_os = "macos")]
+    fn assert_still_signed_in(db: &crate::storage::db::Db, state: &AppState) {
         assert!(
             state.token_cache.lock().unwrap().is_some(),
             "the session is still cached"
@@ -1183,22 +1229,21 @@ mod tests {
         assert!(crate::file_provider::visible_root(db).is_some());
     }
 
-    /// DBSYNC-128: a reset that fails leaves the user signed in with everything as it was.
+    /// DBSYNC-128: a reset that fails leaves the user signed in with everything as it was, and says
+    /// so.
     ///
     /// The lever aborts the deletion of `known_folders` only once `local_file_index` is already empty
     /// (the pattern of `reset_sync_state_rolls_back_when_a_deletion_fails_partway`), so the failure
-    /// happens partway through the reset and the surviving row proves the rollback.
+    /// happens partway through the reset and what survives proves the rollback.
     ///
-    /// Proof it can fail: moving `reset_sync_state` after `forget_session`, or ignoring its error
-    /// (`let _ =`), drops the session (and the second also clears the breadcrumb).
+    /// Proof it can fail: moving the reset after `forget_session`, or ignoring its error, reaches the
+    /// keychain; dropping the message mapping loses "still signed in".
     #[cfg(target_os = "macos")]
     #[test]
     fn a_failed_reset_leaves_the_user_signed_in_with_dropbox_in_finder() {
         let (app, db, dir) = mock_app();
         let state = app.state::<AppState>();
         signed_in_with_dropbox_in_finder(&db, &state);
-        // A row trigger fires per deleted row: without a folder there is nothing to abort on.
-        db.upsert_known_folder("sub").unwrap();
         install_trigger(
             &dir,
             "CREATE TRIGGER fail_reset BEFORE DELETE ON known_folders BEGIN \
@@ -1206,31 +1251,35 @@ mod tests {
                WHERE (SELECT COUNT(*) FROM local_file_index) = 0; \
              END",
         );
-        let mut forgot = false;
 
-        let result = super::disconnect_with(
-            &state,
-            |_| forgot = true,
-            || crate::file_provider::mark_left(&db),
-        );
+        let error = sign_out(&app);
 
-        assert!(result.is_err(), "the failure is reported");
-        assert_still_signed_in(&db, &state, forgot);
+        assert!(error.contains("reset fails partway"), "{error}");
+        assert!(error.contains("still signed in"), "{error}");
+        assert_still_signed_in(&db, &state);
         assert_eq!(
             db.list_local_files().unwrap().len(),
             1,
             "the reset rolled back"
         );
+        assert!(
+            db.projection_holds_anything().unwrap(),
+            "so did the projection"
+        );
         assert_eq!(
-            db.get_app_config("remote_delta_cursor").unwrap().as_deref(),
+            db.get_app_config(crate::remote_index::REMOTE_DELTA_CURSOR_KEY)
+                .unwrap()
+                .as_deref(),
             Some("cursor-1")
         );
     }
 
-    /// DBSYNC-128: when the breadcrumb cannot be deleted, Dropbox stays in Finder, so the session
-    /// must stay too.
+    /// DBSYNC-128: when the breadcrumb cannot be deleted Dropbox stays in Finder, so the session must
+    /// stay too, and the error says so. Goes through the real command, so the `disable` call and its
+    /// message are covered, not only `disconnect_with`.
     ///
-    /// Proof it can fail: running `forget_session` before `leave_finder` drops the session.
+    /// Proof it can fail: dropping the session before the Finder step, or ignoring `disable`'s error
+    /// in `disconnect_dropbox`, reaches the keychain.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_failed_finder_step_leaves_the_user_signed_in() {
@@ -1245,31 +1294,20 @@ mod tests {
                 crate::file_provider::BREADCRUMB_KEY
             ),
         );
-        let mut forgot = false;
 
-        let result = super::disconnect_with(
-            &state,
-            |_| forgot = true,
-            || crate::file_provider::mark_left(&db),
-        );
+        let error = sign_out(&app);
 
-        assert!(result.is_err(), "the failure is reported");
-        assert!(
-            !forgot,
-            "the session must not be dropped when a local step failed"
-        );
-        assert!(
-            state.token_cache.lock().unwrap().is_some(),
-            "the session is still cached"
-        );
-        assert!(
-            crate::file_provider::started(&db),
-            "the breadcrumb keeps Dropbox in Finder"
-        );
+        assert!(error.contains("breadcrumb stays"), "{error}");
+        assert!(error.contains("still signed in"), "{error}");
+        assert_still_signed_in(&db, &state);
     }
 
-    /// DBSYNC-128: a sign-out that succeeds drops the session once and leaves nothing that would
-    /// keep Dropbox in Finder or stop onboarding from offering *Start*.
+    /// DBSYNC-128: a sign-out that succeeds drops the session once and leaves nothing that would keep
+    /// Dropbox in Finder or stop onboarding from offering *Start*, including a delta cursor a seed
+    /// wrote back while the token was still valid.
+    ///
+    /// Goes through `disconnect_with`: the real session step reaches the keychain and the real
+    /// `disable` spawns the removal onto the panicking test domain.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_complete_sign_out_leaves_finder_and_the_session() {
@@ -1282,6 +1320,9 @@ mod tests {
             &state,
             |s| {
                 forgot += 1;
+                // A seed that listed before the revoke lands now.
+                s.db.set_app_config(crate::remote_index::REMOTE_DELTA_CURSOR_KEY, "reseeded")
+                    .unwrap();
                 *s.token_cache.lock().unwrap() = None;
             },
             || crate::file_provider::mark_left(&db),
@@ -1296,6 +1337,13 @@ mod tests {
             "onboarding offers *Start* again"
         );
         assert!(db.list_local_files().unwrap().is_empty());
+        assert!(!db.projection_holds_anything().unwrap());
+        assert_eq!(
+            db.get_app_config(crate::remote_index::REMOTE_DELTA_CURSOR_KEY)
+                .unwrap(),
+            None,
+            "the cursor written back during sign-out is gone"
+        );
     }
 }
 

@@ -24,7 +24,7 @@ export function useDisconnect(
     } finally {
       // Refresh even on error so the UI reflects whatever the backend state ended
       // up in. A failure before the session is dropped leaves the user signed in,
-      // so they can try again (DBSYNC-128); one after it leaves authOk=false.
+      // so they can try again (DBSYNC-128); one after it normally leaves authOk=false.
       await refreshStartupRequirements();
       setDisconnecting(false);
     }
