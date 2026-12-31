@@ -36,6 +36,8 @@ mod state;
 mod storage;
 mod sync;
 mod sync_pipeline;
+#[cfg(target_os = "macos")]
+mod updater;
 #[cfg(windows)]
 mod windows_file_assoc;
 #[cfg(windows)]
@@ -249,6 +251,21 @@ pub fn run() {
         .manage(app_state)
         .plugin(tauri_plugin_opener::init());
 
+    // DBSYNC-39: a family build (all three `UPDATER_*` values baked in) gets the updater. The plugin
+    // reads `plugins.updater` at registration, so its block goes into the context here rather than
+    // into `tauri.conf.json`; every other build registers nothing.
+    #[allow(unused_mut)]
+    let mut context = app_context();
+    #[cfg(target_os = "macos")]
+    if let Some(config) = crate::updater::UpdaterConfig::from_build() {
+        context
+            .config_mut()
+            .plugins
+            .0
+            .insert("updater".to_string(), config.plugin_config());
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+
     // The notification plugin pulls WinRT `windows`-crate imports that make the
     // lib *test* binary fail to load on Windows (STATUS_ENTRYPOINT_NOT_FOUND — a
     // known Tauri/windows-rs cargo-test issue; the real app binary is unaffected).
@@ -403,6 +420,10 @@ pub fn run() {
                 .on_menu_event(move |app, event| {
                     if event.id.as_ref() == "quit" {
                         app.exit(0);
+                    } else if event.id.as_ref() == "install_update" {
+                        // DBSYNC-39: only a family build ever adds this item (`updater::offer`).
+                        #[cfg(target_os = "macos")]
+                        crate::updater::install_from_menu(app);
                     } else if event.id.as_ref() == "settings" {
                         // Off the event-handler thread: building a window can deadlock
                         // on Windows.
@@ -420,6 +441,12 @@ pub fn run() {
                     false
                 }
             };
+
+            // DBSYNC-39: the update item lives in the tray menu, so no tray means no updater.
+            #[cfg(target_os = "macos")]
+            if tray_ok {
+                crate::updater::start(app.handle(), &menu);
+            }
 
             // Step 0: both windows start hidden (tauri.conf.json `visible: false`). The
             // `main` flyout is never shown here — it only appears via the tray click
@@ -567,7 +594,7 @@ pub fn run() {
             commands::get_startup_at_login,
             commands::set_startup_at_login
         ])
-        .build(app_context())
+        .build(context)
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {

@@ -70,3 +70,31 @@ and can be revoked on its own.
 The last two are easy to overlook and expensive to get wrong. `auth/oauth.rs` reads both
 through `option_env!`, so a release built with `ci.yml`'s `dummy` placeholder compiles,
 signs and notarizes perfectly — and then cannot authenticate against Dropbox at all.
+
+### Family update channel (optional, DBSYNC-39)
+
+This repository publishes no public release: everyone builds the app with their own Dropbox
+secrets. A build made for a family can update itself from a **separate private repository**
+that holds only update archives and `latest.json`. Without the settings below the job does
+exactly what it did before, and the app has no updater.
+
+| Name | Kind | What it is |
+|---|---|---|
+| `UPDATES_REPO` | variable | `owner/name` of the private updates repository |
+| `UPDATER_ENDPOINT` | variable | `https://raw.githubusercontent.com/<owner>/<repo>/main/latest.json` |
+| `UPDATER_PUBKEY` | variable | the public key printed by `tauri signer generate` |
+| `UPDATER_GITHUB_TOKEN` | secret | fine-grained token, **read-only** Contents on that repository only; baked into the app |
+| `UPDATES_REPO_TOKEN` | secret | fine-grained token, read/write Contents on that repository; used only to publish |
+| `TAURI_SIGNING_PRIVATE_KEY` | secret | the private key from `tauri signer generate` |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | secret | its password |
+
+- **Never lose the private key.** Its public half is inside every installed copy; with a new
+  key, no installed copy accepts an update again and each Mac must be reinstalled by hand.
+- **The read-only token is extractable from the app.** It must grant nothing beyond reading
+  that one repository, which holds only builds the family already has.
+- Tags must be SemVer, with the pre-release number dotted: `v0.1.0-beta.3`, not
+  `v0.1.0-beta3` (otherwise `beta10` sorts below `beta2` and is never offered).
+- A tag build takes its version from the tag; the update archive is made from the stapled app,
+  signed, attached to a release in the updates repository, and `latest.json` is written last.
+- A local family build sets the same three `UPDATER_*` values in `apps/desktop/.env`
+  (see `.env.example`). One or two of them fails the build on purpose.
