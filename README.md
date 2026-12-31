@@ -75,8 +75,9 @@ signs and notarizes perfectly — and then cannot authenticate against Dropbox a
 
 This repository publishes no public release: everyone builds the app with their own Dropbox
 secrets. A build made for a family can update itself from a **separate private repository**
-that holds only update archives and `latest.json`. Without the settings below the job does
-exactly what it did before, and the app has no updater.
+that holds only update archives and `latest.json`. Without the settings below the app has no
+updater and the job publishes only the draft release. Every tag build, configured or not, must be
+`v<semver>` and carries that version (see below).
 
 | Name | Kind | What it is |
 |---|---|---|
@@ -93,8 +94,19 @@ exactly what it did before, and the app has no updater.
 - **The read-only token is extractable from the app.** It must grant nothing beyond reading
   that one repository, which holds only builds the family already has.
 - Tags must be SemVer, with the pre-release number dotted: `v0.1.0-beta.3`, not
-  `v0.1.0-beta3` (otherwise `beta10` sorts below `beta2` and is never offered).
-- A tag build takes its version from the tag; the update archive is made from the stapled app,
-  signed, attached to a release in the updates repository, and `latest.json` is written last.
-- A local family build sets the same three `UPDATER_*` values in `apps/desktop/.env`
-  (see `.env.example`). One or two of them fails the build on purpose.
+  `v0.1.0-beta3` (otherwise `beta10` sorts below `beta9` and is never offered). The job refuses
+  an undotted one.
+- A tag build takes its version from the tag, and its run number becomes the build number of the
+  app and of the File Provider extension. A channel release at the `Cargo.toml` version itself is
+  refused: the app does not check for updates at that version (see the next point).
+- The update archive is made from the stapled app, checked, signed, verified against
+  `UPDATER_PUBKEY`, attached to a release in the updates repository, and `latest.json` is written
+  last. The step refuses to publish when any `UPDATER_*` value is missing.
+- Only tag runs bake the `UPDATER_*` values in. A manual run builds without them, so its
+  downloadable artifact carries no token.
+- **Family builds come from tag runs.** A local build with the `UPDATER_*` values in
+  `apps/desktop/.env` compiles (one or two of them fails the build on purpose), but at the
+  `Cargo.toml` version it never checks: `0.1.0` outranks every `0.1.0-beta.N`, so it would never
+  be offered anything. To make one by hand, give it a release version:
+  `npm --workspace apps/desktop run tauri -- build --config '{"version":"0.1.0-beta.3"}'`.
+  `npm run dev` never checks either: only an installed `.app` does.

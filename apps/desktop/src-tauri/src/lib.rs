@@ -47,6 +47,10 @@ mod windows_shell_menu;
 #[cfg(windows)]
 mod windows_startup;
 
+/// The tray item a family build adds when an update is offered (DBSYNC-39, `updater::offer`). Here,
+/// compiled on every platform, because the menu handler below matches it on every platform.
+pub(crate) const INSTALL_UPDATE_MENU_ID: &str = "install_update";
+
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -420,7 +424,7 @@ pub fn run() {
                 .on_menu_event(move |app, event| {
                     if event.id.as_ref() == "quit" {
                         app.exit(0);
-                    } else if event.id.as_ref() == "install_update" {
+                    } else if event.id.as_ref() == INSTALL_UPDATE_MENU_ID {
                         // DBSYNC-39: only a family build ever adds this item (`updater::offer`).
                         #[cfg(target_os = "macos")]
                         crate::updater::install_from_menu(app);

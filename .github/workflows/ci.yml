@@ -189,6 +189,16 @@ jobs:
         # That is why it must never be matrixed onto another OS.
         run: npm --workspace apps/desktop run bundle:dev
 
+      - name: Check the family-build path compiles
+        # DBSYNC-39. The updater and its context injection exist only when all three UPDATER_* values
+        # are baked in, which no other step does, so a break there would first show on a release tag
+        # after notarization. Dummy values: this proves the path compiles, nothing else.
+        env:
+          UPDATER_ENDPOINT: https://example.invalid/latest.json
+          UPDATER_GITHUB_TOKEN: dummy
+          UPDATER_PUBKEY: dummy
+        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+
       - name: Check the bundle holds exactly one appex
         # DBSYNC-123. The same script gates the release; running it here catches a bundle change in the PR.
         run: bash apps/desktop/scripts/check-bundle-appexes.sh apps/desktop/src-tauri/target/release/bundle/macos/DropboxSyncDesktop.app

@@ -6,14 +6,21 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { manifest, versionFromTag } from "./updater-release.mjs";
+import { manifest, signatureMatches, versionFromTag } from "./updater-release.mjs";
 
 const script = join(dirname(fileURLToPath(import.meta.url)), "updater-release.mjs");
 
 test("a release tag gives its semver version", () => {
   assert.equal(versionFromTag("v0.1.0-beta.3"), "0.1.0-beta.3");
   assert.equal(versionFromTag("v1.2.3"), "1.2.3");
-  assert.equal(versionFromTag("v0.1.0-rc1"), "0.1.0-rc1");
+  assert.equal(versionFromTag("v0.1.0-beta"), "0.1.0-beta");
+  assert.equal(versionFromTag("v0.1.0-rc.10"), "0.1.0-rc.10");
+});
+
+test("an undotted pre-release number is refused, because beta10 would sort below beta9", () => {
+  for (const tag of ["v0.1.0-beta2", "v0.1.0-rc1", "v0.1.0-beta.3-rc1"]) {
+    assert.throws(() => versionFromTag(tag), /dotted pre-release number/, tag);
+  }
 });
 
 test("anything that is not v<semver> is refused", () => {
@@ -54,4 +61,37 @@ test("the command line prints a manifest from the .sig file", () => {
   assert.equal(out.version, "0.1.0-beta.3");
   assert.equal(out.platforms["darwin-aarch64"].signature, sig.trim());
   assert.equal(out.platforms["darwin-aarch64"].url, url);
+});
+
+// Throwaway `tauri signer generate` keys and a `tauri signer sign` signature of DATA; the private
+// halves were never kept.
+const PUB = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVGQjAzRTRGRENCQzU3ClJXUlh2TnhQUHJCZkFNVCs0TS9MK1VmZkk2OEoxUkVNMFhpQjRENUoybndRMnhlMGxWTm5HYTFWCg==";
+const OTHER = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFFNDQwN0YxNEZCNDcwNjUKUldSbGNMUlA4UWRFcm5SbmJ6SU5tRGd6dWtNQmJ3bmNlYUlQT2QzYU9XRnZtTW5CdjBzSGh3N3YK";
+const SIG = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSWHZOeFBQckJmQUl6WVBCRHJFaGliWXdqSlRjcks3NWpjYnV6RGZ4L2xUcjBteTE0V3FyQ3lNSjloWExCOHJIY0M5QndmdHMzRXd4ZnFFdm5HSHp2NEtoUG0xeVNHalFrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzEzMzAyCWZpbGU6ZGF0YS50eHQKREdWN3dTLytiWU9hczRxREY1UmNNY0o5TXhYR2dKMnc0cFJCK3pSTEJtOFNUM2lST3Z3ZDVHNS9CN1VhZms2RG1hV2NXcEZDOGhCZDUvQnlpNlJZQXc9PQo=";
+const DATA = Buffer.from("hello DBSYNC-39\n");
+
+test("a signature by the matching key verifies", () => {
+  assert.equal(signatureMatches(PUB, DATA, SIG), true);
+});
+
+test("another key, other data or a tampered signature does not", () => {
+  assert.equal(signatureMatches(OTHER, DATA, SIG), false);
+  assert.equal(signatureMatches(PUB, Buffer.from("hello DBSYNC-40\n"), SIG), false);
+  const lines = Buffer.from(SIG, "base64").toString("utf8").split("\n");
+  lines[2] = lines[2].replace("data.txt", "evil.txt");
+  assert.equal(signatureMatches(PUB, DATA, Buffer.from(lines.join("\n")).toString("base64")), false);
+});
+
+test("a value that is not a minisign key or signature is an error, not a pass", () => {
+  assert.throws(() => signatureMatches("bm90IGEga2V5", DATA, SIG), /not a minisign file/);
+  assert.throws(() => signatureMatches(PUB, DATA, "bm90IGEgc2ln"), /not a minisign file/);
+});
+
+test("the verify command fails on a wrong key", () => {
+  const dir = mkdtempSync(join(tmpdir(), "updater-verify-"));
+  writeFileSync(join(dir, "data.txt"), DATA);
+  writeFileSync(join(dir, "data.txt.sig"), SIG);
+  const run = (key) => execFileSync("node", [script, "verify", key, join(dir, "data.txt"), join(dir, "data.txt.sig")], { encoding: "utf8", stdio: "pipe" });
+  assert.equal(run(PUB), "signature: OK\n");
+  assert.throws(() => run(OTHER));
 });

@@ -20,6 +20,8 @@ const REQUIRED = {
   "group required for a real build": /RENDER_ARGS\+=\(--require-group\)/,
   "rendered entitlements are signed": /SIGN_ARGS\+=\(CODE_SIGN_ENTITLEMENTS="\$ENTITLEMENTS" DBSYNC_APP_GROUP_ID="\$APP_GROUP_ID"\)/,
   "strict shell": /^set -euo pipefail$/m,
+  "release version stamped on the appex (DBSYNC-39)":
+    /SIGN_ARGS\+=\(MARKETING_VERSION="\$DBSYNC_APPEX_VERSION" CURRENT_PROJECT_VERSION="\$DBSYNC_APPEX_BUILD"\)/,
   "principal class guard": /does not match the ObjC class the binary exports/,
 };
 
