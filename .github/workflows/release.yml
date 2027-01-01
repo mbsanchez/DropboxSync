@@ -38,6 +38,8 @@
 # the build on purpose (`updater.rs`), and so does the publish step. With none, the job builds and
 # publishes what it did before, with one change for every tag: the tag must be v<semver> with a
 # dotted pre-release number (v0.1.0-beta.3), and the app and its extension carry that version.
+# With them, a pushed tag builds the app with the read token inside, so it publishes nothing in this
+# public repository: the update archive and the installer go to a release in UPDATES_REPO (DBSYNC-130).
 #
 #   UPDATES_REPO                 VARIABLE: owner/name of the private repository holding updates
 #   UPDATER_ENDPOINT             VARIABLE: the latest.json URL the app reads (raw URL in that repo)
@@ -216,7 +218,9 @@ jobs:
           UPDATER_GITHUB_TOKEN: ${{ env.UPDATES_CHANNEL == 'true' && secrets.UPDATER_GITHUB_TOKEN || '' }}
         run: |
           set -euo pipefail
-          ARGS=(build --bundles app,dmg)
+          # No dmg from Tauri (DBSYNC-130): it would be made now, before the staple, and the app inside
+          # would carry no ticket. "Notarize and staple" builds it from the stapled app.
+          ARGS=(build --bundles app)
           if [ -n "${VERSION_CONFIG:-}" ]; then ARGS+=(--config "$VERSION_CONFIG"); fi
           npm --workspace apps/desktop run tauri -- "${ARGS[@]}"
 
@@ -298,17 +302,23 @@ jobs:
             --key "$KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" \
             --wait --timeout 30m
 
-          # Staple the .app, then the .dmg separately. Stapling the app does not staple the
-          # disk image that contains it, and an unstapled dmg makes Gatekeeper reach the
-          # network on first open — which fails on a machine that is offline.
+          # Staple the .app, then build the .dmg from it and staple that separately. Stapling the app
+          # does not staple the disk image that contains it, and an unstapled dmg makes Gatekeeper reach
+          # the network on first open — which fails on a machine that is offline. The image is made
+          # here, not by Tauri, so the app dragged out of it is the stapled one too (DBSYNC-130).
           xcrun stapler staple "$APP"
-          DMG=$(find "$BUNDLE/dmg" -name '*.dmg' -maxdepth 1 | head -1)
-          if [ -n "$DMG" ]; then
-            xcrun notarytool submit "$DMG" \
-              --key "$KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" \
-              --wait --timeout 30m
-            xcrun stapler staple "$DMG"
-          fi
+          APP_VERSION=$(plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist")
+          # Tauri no longer writes here, so any image already present is stale (a restored cache, an
+          # earlier run on a self-hosted runner) and would be the second .dmg "Verify" refuses.
+          mkdir -p "$BUNDLE/dmg"
+          rm -f "$BUNDLE"/dmg/*.dmg
+          DMG="$BUNDLE/dmg/DropboxSyncDesktop_${APP_VERSION}_aarch64.dmg"
+          bash apps/desktop/scripts/make-dmg.sh "$APP" "$DMG"
+          codesign --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$DMG"
+          xcrun notarytool submit "$DMG" \
+            --key "$KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" \
+            --wait --timeout 30m
+          xcrun stapler staple "$DMG"
 
           rm -f "$KEY"
 
@@ -349,9 +359,25 @@ jobs:
           # The check that actually predicts what happens on the user's Mac.
           spctl --assess --type execute --verbose=4 "$APP"
 
-          DMG=$(find "$BUNDLE/dmg" -name '*.dmg' -maxdepth 1 | head -1)
-          if [ -n "$DMG" ]; then
-            xcrun stapler validate "$DMG"
+          # Exactly one image, the one built from the stapled app. Before DBSYNC-130 a missing dmg was
+          # skipped here, and a release could go out with no installer at all.
+          shopt -s nullglob
+          DMGS=("$BUNDLE"/dmg/*.dmg)
+          if [ "${#DMGS[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one .dmg in $BUNDLE/dmg, found ${#DMGS[@]}"
+            exit 1
+          fi
+          xcrun stapler validate "${DMGS[0]}"
+          spctl --assess --type open --context context:primary-signature --verbose=4 "${DMGS[0]}"
+          # The app inside the image is what a user runs: it must carry its own ticket.
+          MNT=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$MNT" "${DMGS[0]}" >/dev/null
+          STATUS=0
+          xcrun stapler validate "$MNT/DropboxSyncDesktop.app" || STATUS=$?
+          hdiutil detach "$MNT" >/dev/null || hdiutil detach -force "$MNT" >/dev/null
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::the app inside the .dmg is not stapled"
+            exit 1
           fi
 
       - name: Package the app for upload
@@ -367,15 +393,17 @@ jobs:
         # A pushed tag only (DBSYNC-39): a manual run, even on a tag, builds without the updater, so
         # its draft could be published as that tag's release and install a copy that never updates.
         # It leaves an artifact instead.
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        # Never a channel build (DBSYNC-130): UPDATES_CHANNEL is the flag that bakes the read token
+        # into the app, so the same flag keeps that app off this public repository. Its installer is
+        # published with its update, in the private UPDATES_REPO.
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && env.UPDATES_CHANNEL != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           BUNDLE=apps/desktop/src-tauri/target/release/bundle
-          ASSETS=("$RUNNER_TEMP/DropboxSyncDesktop-macos-arm64.zip")
-          DMG=$(find "$BUNDLE/dmg" -name '*.dmg' -maxdepth 1 | head -1)
-          [ -n "$DMG" ] && ASSETS+=("$DMG")
+          # "Verify" has already required exactly one dmg.
+          ASSETS=("$RUNNER_TEMP/DropboxSyncDesktop-macos-arm64.zip" "$BUNDLE"/dmg/*.dmg)
 
           gh release create "${GITHUB_REF_NAME}" \
             --title "${GITHUB_REF_NAME}" \
@@ -490,6 +518,37 @@ jobs:
             echo "::error::the archive downloaded with UPDATER_GITHUB_TOKEN is not the one uploaded"
             exit 1
           fi
+
+          # DBSYNC-130: the installer, next to the update. This build carries the read token, so it is
+          # published only here, never in the public repository. Same rules as the archive: a name of
+          # its own per run (a re-run never replaces a download link), checked before upload, read
+          # back with the token the family has, and before latest.json so the channel never offers a
+          # version whose installer is missing.
+          shopt -s nullglob
+          DMGS=("$BUNDLE"/dmg/*.dmg)
+          if [ "${#DMGS[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one .dmg in $BUNDLE/dmg, found ${#DMGS[@]}"
+            exit 1
+          fi
+          DMG_NAME="DropboxSyncDesktop-$VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.dmg"
+          DMG="$OUT/$DMG_NAME"
+          cp "${DMGS[0]}" "$DMG"
+          xcrun stapler validate "$DMG"
+          gh release upload "$GITHUB_REF_NAME" -R "$UPDATES_REPO" "$DMG"
+          DMG_ID=$(gh api "repos/$UPDATES_REPO/releases/tags/$GITHUB_REF_NAME" \
+            --jq ".assets[] | select(.name == \"$DMG_NAME\") | .id")
+          if [ -z "$DMG_ID" ]; then
+            echo "::error::the uploaded $DMG_NAME is not on the release"
+            exit 1
+          fi
+          curl -sSfL -H "Authorization: Bearer $UPDATER_GITHUB_TOKEN" \
+            -H "Accept: application/octet-stream" -o "$OUT/fetched.dmg" \
+            "https://api.github.com/repos/$UPDATES_REPO/releases/assets/$DMG_ID"
+          if ! cmp -s "$DMG" "$OUT/fetched.dmg"; then
+            echo "::error::the installer downloaded with UPDATER_GITHUB_TOKEN is not the one uploaded"
+            exit 1
+          fi
+
           node apps/desktop/scripts/updater-release.mjs manifest "$VERSION" "$TARBALL.sig" \
             "$ASSET_URL" "DropboxSync $VERSION" > "$OUT/latest.json"
 
@@ -501,6 +560,8 @@ jobs:
           gh api "${PUT[@]}" --jq .commit.sha
 
       - name: Upload artifacts for a manual run
+        # Never true when UPDATES_CHANNEL is: a manual run is never a channel run, so this artifact,
+        # which anyone signed in can download, never holds the read token.
         if: ${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@v4
         with:
