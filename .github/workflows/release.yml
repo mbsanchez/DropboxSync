@@ -34,6 +34,19 @@
 #   DROPBOX_APP_KEY              real value; `option_env!` bakes it into the binary at build
 #   DROPBOX_REDIRECT_URI         real value; same mechanism
 #
+# Optional, the family update channel (DBSYNC-39). All of them or none: a half-set channel fails
+# the build on purpose (`updater.rs`), and so does the publish step. With none, the job builds and
+# publishes what it did before, with one change for every tag: the tag must be v<semver> with a
+# dotted pre-release number (v0.1.0-beta.3), and the app and its extension carry that version.
+#
+#   UPDATES_REPO                 VARIABLE: owner/name of the private repository holding updates
+#   UPDATER_ENDPOINT             VARIABLE: the latest.json URL the app reads (raw URL in that repo)
+#   UPDATER_PUBKEY               VARIABLE: the minisign public key the app verifies updates with
+#   UPDATER_GITHUB_TOKEN         read-only token for that repository, baked into the app
+#   UPDATES_REPO_TOKEN           write token for that repository, used only to publish
+#   TAURI_SIGNING_PRIVATE_KEY    the minisign private key; losing it ends updates for every copy
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+#
 # The last two matter more than they look. `auth/oauth.rs` reads both through `option_env!`,
 # so a release built with ci.yml's `dummy` compiles, signs and notarizes perfectly and then
 # cannot authenticate against Dropbox at all.
@@ -53,7 +66,10 @@ permissions:
 concurrency:
   # Never cancel a release in flight: a half-finished run can leave a notarization submitted
   # with nothing stapled, and the tag would look released when it is not.
-  group: release-${{ github.ref }}
+  # DBSYNC-39: every pushed tag shares one group, so two releases never write `latest.json` at once and
+  # the last to finish cannot be an older version. GitHub keeps only one pending run per group and
+  # cancels the one before it, so push release tags one at a time.
+  group: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 'release-tags' || format('release-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
@@ -77,6 +93,10 @@ jobs:
       # twice and nobody could confirm by eye that the two matched. Why the tree holds no literal
       # team id: see docs/adr/0005-macos-app-sandbox-app-group-and-signing.md.
       APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      # DBSYNC-39: publish to the family channel only for a pushed tag, and only where it is
+      # configured. A manual run is never a channel run, even when started on a tag.
+      UPDATES_CHANNEL: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.UPDATES_REPO_TOKEN != '' }}
+      UPDATES_REPO: ${{ vars.UPDATES_REPO }}
 
     steps:
       - uses: actions/checkout@v4
@@ -158,9 +178,47 @@ jobs:
             exit 1
           fi
 
+      - name: Take the app version from the tag
+        # DBSYNC-39. tauri.conf.json pins 0.1.0; the updater offers only a strictly greater version, so
+        # a tag build carries the tag's version. `v0.1.0-beta.3`, dotted, so beta.10 sorts above beta.2.
+        # The host's CFBundleVersion and the appex's version and build number change with every run, so
+        # an updated bundle is never mistaken for the one it replaces.
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node apps/desktop/scripts/updater-release.mjs version "$GITHUB_REF_NAME")
+          CRATE=$(sed -n 's/^version = "\(.*\)"$/\1/p' apps/desktop/src-tauri/Cargo.toml | head -1)
+          # The app refuses to check for updates at the crate's own version (`updater.rs`), so a
+          # channel release at that version would be the last one the family ever gets.
+          if [ "$UPDATES_CHANNEL" = true ] && [ "$VERSION" = "$CRATE" ]; then
+            echo "::error::$GITHUB_REF_NAME equals the Cargo.toml version $CRATE; family builds need a release version"
+            exit 1
+          fi
+          printf '{"version":"%s","bundle":{"macOS":{"bundleVersion":"%s"}}}\n' "$VERSION" "$RUN_NUMBER" \
+            > "$RUNNER_TEMP/version.conf.json"
+          {
+            echo "VERSION_CONFIG=$RUNNER_TEMP/version.conf.json"
+            echo "DBSYNC_APPEX_VERSION=${VERSION%%-*}"
+            echo "DBSYNC_APPEX_BUILD=$RUN_NUMBER"
+          } >> "$GITHUB_ENV"
+          echo "app version $VERSION (build $RUN_NUMBER)"
+
       - name: Build and sign the app bundle
         # Signing only. Notarization is the next step, on purpose — see the header.
-        run: npm --workspace apps/desktop run tauri -- build --bundles app,dmg
+        env:
+          # DBSYNC-39: baked in by `updater.rs`, for a channel release only. Elsewhere (no channel,
+          # or a manual run, whose artifact anyone signed in could download from this public
+          # repository) they are empty, which builds an app with no updater and no token in it.
+          UPDATER_ENDPOINT: ${{ env.UPDATES_CHANNEL == 'true' && vars.UPDATER_ENDPOINT || '' }}
+          UPDATER_PUBKEY: ${{ env.UPDATES_CHANNEL == 'true' && vars.UPDATER_PUBKEY || '' }}
+          UPDATER_GITHUB_TOKEN: ${{ env.UPDATES_CHANNEL == 'true' && secrets.UPDATER_GITHUB_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          ARGS=(build --bundles app,dmg)
+          if [ -n "${VERSION_CONFIG:-}" ]; then ARGS+=(--config "$VERSION_CONFIG"); fi
+          npm --workspace apps/desktop run tauri -- "${ARGS[@]}"
 
       - name: Check the App Group entitlements before notarizing
         # DBSYNC-97. Runs between build and notarize so a wrong group fails in seconds instead of
@@ -306,7 +364,10 @@ jobs:
             "$RUNNER_TEMP/DropboxSyncDesktop-macos-arm64.zip"
 
       - name: Publish the GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
+        # A pushed tag only (DBSYNC-39): a manual run, even on a tag, builds without the updater, so
+        # its draft could be published as that tag's release and install a copy that never updates.
+        # It leaves an artifact instead.
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -322,8 +383,125 @@ jobs:
             --draft \
             "${ASSETS[@]}"
 
+      - name: Publish the update to the family channel
+        # DBSYNC-39. After notarize, staple and verify, never before: the archive is made here from
+        # the stapled app, which is why `createUpdaterArtifacts` stays off (Tauri would make it at
+        # build time, before the staple). The keys exist only in this step.
+        if: env.UPDATES_CHANNEL == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.UPDATES_REPO_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Checked here: the app was built with these, and a release without them would be an app
+          # that can never update again, installed on every family Mac. The endpoint and the
+          # repository name are not secret (without the token the channel answers 404) and appear in
+          # this public log; only the tokens and the key are masked.
+          UPDATER_ENDPOINT: ${{ vars.UPDATER_ENDPOINT }}
+          UPDATER_PUBKEY: ${{ vars.UPDATER_PUBKEY }}
+          UPDATER_GITHUB_TOKEN: ${{ secrets.UPDATER_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${UPDATES_REPO:?the UPDATES_REPO repository variable is not set}"
+          for v in UPDATER_ENDPOINT UPDATER_PUBKEY UPDATER_GITHUB_TOKEN; do
+            if [ -z "${!v:-}" ]; then
+              echo "::error::$v is not set: this build has no updater, and publishing it would strand every family Mac"
+              exit 1
+            fi
+          done
+          # The app reads the channel at UPDATER_ENDPOINT and this step writes it in UPDATES_REPO: if
+          # the two disagree, every copy built from here on reads a channel that never changes.
+          WANT="https://raw.githubusercontent.com/$UPDATES_REPO/main/latest.json"
+          if [ "$UPDATER_ENDPOINT" != "$WANT" ]; then
+            echo "::error::UPDATER_ENDPOINT is $UPDATER_ENDPOINT, but this step publishes to $WANT"
+            exit 1
+          fi
+          BUNDLE=apps/desktop/src-tauri/target/release/bundle
+          VERSION=$(node apps/desktop/scripts/updater-release.mjs version "$GITHUB_REF_NAME")
+          OUT="$RUNNER_TEMP/updater"
+          mkdir -p "$OUT/check"
+
+          # What latest.json offers now, from the API rather than the cached raw URL. A lower version
+          # is refused (a re-run of an older tag would take every Mac backwards); an equal one is a
+          # re-run of this tag.
+          # Pinned to main, the branch UPDATER_ENDPOINT reads. Only a 404 means "no channel yet": any
+          # other failure stops here, instead of skipping these checks and failing at the PUT.
+          SHA=""
+          if ! gh api "repos/$UPDATES_REPO/contents/latest.json?ref=main" > "$OUT/current.json" 2> "$OUT/current.err"; then
+            if ! grep -q 'HTTP 404' "$OUT/current.err"; then
+              echo "::error::cannot read latest.json from $UPDATES_REPO: $(cat "$OUT/current.err")"
+              exit 1
+            fi
+          else
+            SHA=$(jq -r .sha "$OUT/current.json")
+            CURRENT=$(jq -r .content "$OUT/current.json" | base64 --decode | jq -r .version)
+            node apps/desktop/scripts/updater-release.mjs not-older "$VERSION" "$CURRENT"
+            # The read token baked into every copy must still read the channel. If it has expired or
+            # lost access, no copy will see this release, and the fix can only arrive as an update.
+            CODE=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $UPDATER_GITHUB_TOKEN" -H "Accept: application/json" \
+              "$UPDATER_ENDPOINT")
+            if [ "$CODE" != 200 ]; then
+              echo "::error::UPDATER_GITHUB_TOKEN cannot read $UPDATER_ENDPOINT (HTTP $CODE)"
+              exit 1
+            fi
+          fi
+
+          # A new name on every run: a re-run never replaces the archive latest.json points to now,
+          # so a Mac that read the old latest.json still downloads what it was offered.
+          NAME="DropboxSyncDesktop-$VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.app.tar.gz"
+          TARBALL="$OUT/$NAME"
+
+          # The plugin drops the archive's first path component, so the .app is the root entry.
+          # COPYFILE_DISABLE: no AppleDouble `._` files, which would break the bundle's seal.
+          COPYFILE_DISABLE=1 tar -czf "$TARBALL" -C "$BUNDLE/macos" DropboxSyncDesktop.app
+
+          # What a family Mac will unpack must be the sealed, stapled app, proven before upload. This
+          # extracts with bsdtar; the plugin uses the `tar` crate, so the real install is proven on a
+          # Mac (#281), not here.
+          tar -xzf "$TARBALL" -C "$OUT/check"
+          codesign --verify --deep --strict "$OUT/check/DropboxSyncDesktop.app"
+          xcrun stapler validate "$OUT/check/DropboxSyncDesktop.app"
+
+          (cd apps/desktop && npx tauri signer sign "$TARBALL")
+          test -s "$TARBALL.sig"
+          # The key the installed copies hold must accept this signature, or no copy ever updates again.
+          node apps/desktop/scripts/updater-release.mjs verify "$UPDATER_PUBKEY" "$TARBALL" "$TARBALL.sig"
+
+          # A re-run of the same tag adds its archive to the existing release.
+          if ! gh release view "$GITHUB_REF_NAME" -R "$UPDATES_REPO" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" -R "$UPDATES_REPO" \
+              --title "$GITHUB_REF_NAME" --notes "DropboxSync $VERSION"
+          fi
+          gh release upload "$GITHUB_REF_NAME" -R "$UPDATES_REPO" "$TARBALL"
+          ASSET_ID=$(gh api "repos/$UPDATES_REPO/releases/tags/$GITHUB_REF_NAME" \
+            --jq ".assets[] | select(.name == \"$NAME\") | .id")
+          if [ -z "$ASSET_ID" ]; then
+            echo "::error::the uploaded $NAME is not on the release"
+            exit 1
+          fi
+
+          # Release assets of a private repository download through the API with the token and
+          # `Accept: application/octet-stream`, the header the plugin sends on download (#278). The
+          # same request with the read token the app holds must give back this exact archive.
+          ASSET_URL="https://api.github.com/repos/$UPDATES_REPO/releases/assets/$ASSET_ID"
+          curl -sSfL -H "Authorization: Bearer $UPDATER_GITHUB_TOKEN" \
+            -H "Accept: application/octet-stream" -o "$OUT/fetched.tar.gz" "$ASSET_URL"
+          if ! cmp -s "$TARBALL" "$OUT/fetched.tar.gz"; then
+            echo "::error::the archive downloaded with UPDATER_GITHUB_TOKEN is not the one uploaded"
+            exit 1
+          fi
+          node apps/desktop/scripts/updater-release.mjs manifest "$VERSION" "$TARBALL.sig" \
+            "$ASSET_URL" "DropboxSync $VERSION" > "$OUT/latest.json"
+
+          # latest.json last: a family Mac sees the new version only once its archive is in place.
+          # The sha read above: if latest.json changed since, the PUT fails instead of overwriting.
+          PUT=(-X PUT "repos/$UPDATES_REPO/contents/latest.json" -f branch=main
+               -f message="DropboxSync $VERSION" -f content="$(base64 < "$OUT/latest.json")")
+          if [ -n "$SHA" ]; then PUT+=(-f sha="$SHA"); fi
+          gh api "${PUT[@]}" --jq .commit.sha
+
       - name: Upload artifacts for a manual run
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        if: ${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@v4
         with:
           name: macos-release-artifacts

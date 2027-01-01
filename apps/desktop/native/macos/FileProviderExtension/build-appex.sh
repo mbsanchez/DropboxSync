@@ -112,6 +112,14 @@ else
   echo "No APPLE_TEAM_ID/DEVELOPMENT_TEAM set: ad-hoc signing (fine for development and CI, not notarizable)."
 fi
 
+# DBSYNC-39: a release build stamps the appex with the release's version and a build number that grows with
+# every run, so an in-place update replaces an extension the system can tell apart from the old one. Without
+# them (local and PR builds) the project's own 0.1.0 (1) stands. Command-line settings, like SIGN_ARGS.
+if [[ -n "${DBSYNC_APPEX_VERSION:-}" && -n "${DBSYNC_APPEX_BUILD:-}" ]]; then
+  SIGN_ARGS+=(MARKETING_VERSION="$DBSYNC_APPEX_VERSION" CURRENT_PROJECT_VERSION="$DBSYNC_APPEX_BUILD")
+  echo "appex version $DBSYNC_APPEX_VERSION ($DBSYNC_APPEX_BUILD)"
+fi
+
 # -scheme is required with -derivedDataPath on recent Xcode; keeps all output under native/.../build/.
 # With `set -u`, a plain "${SIGN_ARGS[@]}" can fail when the array is empty (macOS Bash 3.2).
 xcodebuild \

@@ -56,6 +56,9 @@ objc2 = "0.6"
 block2 = "0.6"
 # NFC/NFD index-key identity (DBSYNC-103). APFS is form-insensitive, the index is not.
 unicode-normalization = "0.1"
+# The family update channel (DBSYNC-39). Registered only in a build with the `UPDATER_*` values.
+# rustls like the app's own reqwest; no zip (Windows installers) and no system proxy.
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
