@@ -8,6 +8,19 @@
 	<string>Dropbox Sync File Provider</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
+	<!-- DBSYNC-132. The Finder sidebar draws the symbol named here, in one colour; without it the entry is a
+	     plain folder. CFBundleIconFile is the app's own colour icon. Xcode builds without an error when
+	     either file is missing, so build-appex.sh checks the built extension for both. -->
+	<key>CFBundleIconFile</key>
+	<string>icon</string>
+	<key>CFBundleIcons</key>
+	<dict>
+		<key>CFBundlePrimaryIcon</key>
+		<dict>
+			<key>CFBundleSymbolName</key>
+			<string>dropboxsync</string>
+		</dict>
+	</dict>
 	<key>CFBundleIdentifier</key>
 	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>CFBundleInfoDictionaryVersion</key>

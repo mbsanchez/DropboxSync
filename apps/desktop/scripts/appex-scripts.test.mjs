@@ -23,6 +23,9 @@ const REQUIRED = {
   "release version stamped on the appex (DBSYNC-39)":
     /SIGN_ARGS\+=\(MARKETING_VERSION="\$DBSYNC_APPEX_VERSION" CURRENT_PROJECT_VERSION="\$DBSYNC_APPEX_BUILD"\)/,
   "principal class guard": /does not match the ObjC class the binary exports/,
+  "no extension left over from the previous build (DBSYNC-132)": /^rm -rf "\$OUT"$(?=[\s\S]*^xcodebuild \\$)/m,
+  "colour icon guard (DBSYNC-132)": /! -s "\$OUT\/Contents\/Resources\/\$\{ICON%\.icns\}\.icns"/,
+  "sidebar symbol guard (DBSYNC-132)": /e\.AssetType === "Vector Glyph" && e\.Name === process\.env\.SYMBOL/,
 };
 
 const script = () => readFileSync(join(macos, "FileProviderExtension", "build-appex.sh"), "utf8");
@@ -54,6 +57,25 @@ test("the File Provider Info.plist uses the File Provider extension point and om
   assert.match(plist, /<key>DBSyncAppGroupID<\/key>/);
   assert.doesNotMatch(plist, /<key>NSExtensionFileProviderDocumentGroup<\/key>/);
   assert.doesNotMatch(plist, /<key>NSPrincipalClass<\/key>/);
+});
+
+test("the sidebar symbol and the colour icon the File Provider Info.plist names exist and are built (DBSYNC-132)", () => {
+  const dir = join(macos, "FileProviderExtension");
+  const plist = readFileSync(join(dir, "Info.plist"), "utf8");
+  const symbol = plist.match(/<key>CFBundleSymbolName<\/key>\s*<string>([^<]+)<\/string>/)?.[1];
+  const set = join(dir, "Assets.xcassets", `${symbol}.symbolset`);
+  const { symbols } = JSON.parse(readFileSync(join(set, "Contents.json"), "utf8"));
+  assert.equal(symbols.length, 1);
+  assert.match(readFileSync(join(set, symbols[0].filename), "utf8"), /<g id="Regular-M"[^>]*>\s*<path d="M/);
+
+  const icon = plist.match(/<key>CFBundleIconFile<\/key>\s*<string>([^<]+)<\/string>/)?.[1];
+  const pbx = readFileSync(join(dir, "DropboxSyncFileProvider.xcodeproj", "project.pbxproj"), "utf8");
+  const path = pbx.match(/lastKnownFileType = image\.icns; name = (\S+); path = "([^"]+)"/);
+  assert.equal(path?.[1], `${icon}.icns`);
+  assert.ok(readFileSync(join(dir, path[2])).length > 0);
+  const resources = pbx.match(/isa = PBXResourcesBuildPhase;[\s\S]*?files = \(([\s\S]*?)\);/)?.[1];
+  assert.match(resources, /Assets\.xcassets in Resources/);
+  assert.match(resources, /icon\.icns in Resources/);
 });
 
 test("the File Provider principal-class guard reads defined symbols only", () => {
