@@ -39,8 +39,9 @@ MIT — see `LICENSE`.
 ## Releasing (macOS)
 
 Pushing a tag matching `v*` runs `.github/workflows/release.yml`: build → sign → notarize →
-staple → verify → draft GitHub release. `workflow_dispatch` runs the same job without
-minting a tag, and uploads the artifacts instead of publishing them.
+staple → verify → a draft GitHub release here or, with the family update channel configured (see
+below), a release in the private updates repository instead. `workflow_dispatch` runs the same
+job without minting a tag, and uploads the artifacts instead of publishing them.
 
 It automates the path that DBSYNC-72 Slice 4 proved by hand first, and it verifies its own
 output with the checks a user's Mac performs on arrival — `codesign --deep --strict`,
@@ -75,9 +76,11 @@ signs and notarizes perfectly — and then cannot authenticate against Dropbox a
 
 This repository publishes no public release: everyone builds the app with their own Dropbox
 secrets. A build made for a family can update itself from a **separate private repository**
-that holds only update archives and `latest.json`. Without the settings below the app has no
-updater and the job publishes only the draft release. Every tag build, configured or not, must be
-`v<semver>` and carries that version (see below).
+that holds its update archives, its installers and `latest.json`. Without the settings below the
+app has no updater, and a tag leaves a draft release here with the `.zip` and the `.dmg`. With
+them, a tag creates nothing in this repository: that build carries the read token, so it is
+published only to the private one. Every tag build, configured or not, must be `v<semver>` and
+carries that version (see below).
 
 | Name | Kind | What it is |
 |---|---|---|
@@ -113,9 +116,18 @@ updater and the job publishes only the draft release. Every tag build, configure
   Mac that read the earlier `latest.json` still downloads what it was offered. All pushed-tag runs
   share one concurrency group and GitHub cancels a pending run when another queues behind it: push
   release tags one at a time.
-- Only a pushed tag publishes: a draft release here and, when configured, the family channel,
-  with the `UPDATER_*` values baked in. A manual run, even on a tag, builds without them and
-  leaves only a downloadable artifact, which carries no token.
+- Only a pushed tag publishes: to the family channel when it is configured, with the `UPDATER_*`
+  values baked in, and otherwise to a draft release here. A manual run, even on a tag, builds
+  without them and leaves only a downloadable artifact, which carries no token.
+- **The family installer** is the `.dmg` on the newest release of the updates repository, next to
+  its update archive; downloading it needs a GitHub account with read access to that repository. It
+  is built from the stapled app, notarized and stapled, read back with the read-only token before
+  `latest.json` changes, and named per run like the archive
+  (`DropboxSyncDesktop-<version>-<run id>-<attempt>.dmg`). After a re-run a release can hold more
+  than one: take the highest `<run id>-<attempt>` **from a run that succeeded**. A run that cannot
+  read its installer back fails and tries to remove it; if its log says it could not, delete that
+  file by hand. An installed copy then updates itself. **The installer contains the read-only
+  token: never share it outside the family**, and never attach it to a release of this repository.
 - **Family builds come from tag runs.** A local build with the `UPDATER_*` values in
   `apps/desktop/.env` compiles (one or two of them fails the build on purpose), but at the
   `Cargo.toml` version it never checks: `0.1.0` outranks every `0.1.0-beta.N`, so it would never
