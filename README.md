@@ -39,7 +39,8 @@ MIT — see `LICENSE`.
 ## Releasing (macOS)
 
 Pushing a tag matching `v*` runs `.github/workflows/release.yml`: build → sign → notarize →
-staple → verify → draft GitHub release. `workflow_dispatch` runs the same job without
+staple → verify → a draft GitHub release here or, with the family update channel configured (see
+below), a release in the private updates repository instead. `workflow_dispatch` runs the same job without
 minting a tag, and uploads the artifacts instead of publishing them.
 
 It automates the path that DBSYNC-72 Slice 4 proved by hand first, and it verifies its own
@@ -121,8 +122,10 @@ carries that version (see below).
 - **The family installer** is the `.dmg` on the newest release of the updates repository, next to
   its update archive; downloading it needs a GitHub account with read access to that repository. It
   is built from the stapled app, notarized and stapled, read back with the read-only token before
-  `latest.json` changes, and named per run like the archive: after a re-run, take the one with the
-  highest run number. An installed copy then updates itself. **It contains the read-only token:
+  `latest.json` changes, and named per run like the archive
+  (`DropboxSyncDesktop-<version>-<run id>-<attempt>.dmg`). After a re-run a release can hold more
+  than one; any of them installs the same version, because one that failed the read-back is
+  removed. Take the highest `<run id>-<attempt>`. An installed copy then updates itself. **It contains the read-only token:
   never share it outside the family**, and never attach it to a release of this repository.
 - **Family builds come from tag runs.** A local build with the `UPDATER_*` values in
   `apps/desktop/.env` compiles (one or two of them fails the build on purpose), but at the

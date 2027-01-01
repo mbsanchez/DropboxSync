@@ -314,6 +314,9 @@ jobs:
           rm -f "$BUNDLE"/dmg/*.dmg
           DMG="$BUNDLE/dmg/DropboxSyncDesktop_${APP_VERSION}_aarch64.dmg"
           bash apps/desktop/scripts/make-dmg.sh "$APP" "$DMG"
+          # The identity the app was signed with. `--keychain` would not pin it: codesign still signs
+          # from the rest of the search list when that keychain lacks it (checked on macOS 26), so the
+          # guard is "Verify", which requires the image's team to equal the app's.
           codesign --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$DMG"
           xcrun notarytool submit "$DMG" \
             --key "$KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" \
@@ -369,14 +372,25 @@ jobs:
           fi
           xcrun stapler validate "${DMGS[0]}"
           spctl --assess --type open --context context:primary-signature --verbose=4 "${DMGS[0]}"
-          # The app inside the image is what a user runs: it must carry its own ticket.
+          # spctl accepts any notarized Developer ID: the image must be signed by the app's own team.
+          DMG_TEAM=$(codesign -dv --verbose=4 "${DMGS[0]}" 2>&1 | sed -n 's/^TeamIdentifier=//p')
+          if [ "$DMG_TEAM" != "$HOST_TEAM" ]; then
+            echo "::error::the .dmg is signed by team '$DMG_TEAM', the app by '$HOST_TEAM'"
+            exit 1
+          fi
+          # The app inside the image is what a user runs, so it gets the same checks as the app above:
+          # its own ticket (it must open offline), an intact seal (a copy that lost symlinks or
+          # extended attributes still has a ticket) and Gatekeeper's verdict.
           MNT=$(mktemp -d)
           hdiutil attach -readonly -nobrowse -mountpoint "$MNT" "${DMGS[0]}" >/dev/null
-          STATUS=0
-          xcrun stapler validate "$MNT/DropboxSyncDesktop.app" || STATUS=$?
+          INNER="$MNT/DropboxSyncDesktop.app"
+          FAILED=""
+          xcrun stapler validate "$INNER" || FAILED="$FAILED stapler"
+          codesign --verify --deep --strict --verbose=2 "$INNER" || FAILED="$FAILED codesign"
+          spctl --assess --type execute --verbose=4 "$INNER" || FAILED="$FAILED spctl"
           hdiutil detach "$MNT" >/dev/null || hdiutil detach -force "$MNT" >/dev/null
-          if [ "$STATUS" -ne 0 ]; then
-            echo "::error::the app inside the .dmg is not stapled"
+          if [ -n "$FAILED" ]; then
+            echo "::error::the app inside the .dmg failed:$FAILED"
             exit 1
           fi
 
@@ -495,6 +509,19 @@ jobs:
           # The key the installed copies hold must accept this signature, or no copy ever updates again.
           node apps/desktop/scripts/updater-release.mjs verify "$UPDATER_PUBKEY" "$TARBALL" "$TARBALL.sig"
 
+          # DBSYNC-130: the installer, checked locally before anything is uploaded, so a run that fails
+          # here leaves nothing on the release (an archive with no installer next to it).
+          shopt -s nullglob
+          DMGS=("$BUNDLE"/dmg/*.dmg)
+          if [ "${#DMGS[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one .dmg in $BUNDLE/dmg, found ${#DMGS[@]}"
+            exit 1
+          fi
+          DMG_NAME="DropboxSyncDesktop-$VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.dmg"
+          DMG="$OUT/$DMG_NAME"
+          cp "${DMGS[0]}" "$DMG"
+          xcrun stapler validate "$DMG"
+
           # A re-run of the same tag adds its archive to the existing release.
           if ! gh release view "$GITHUB_REF_NAME" -R "$UPDATES_REPO" >/dev/null 2>&1; then
             gh release create "$GITHUB_REF_NAME" -R "$UPDATES_REPO" \
@@ -521,19 +548,9 @@ jobs:
 
           # DBSYNC-130: the installer, next to the update. This build carries the read token, so it is
           # published only here, never in the public repository. Same rules as the archive: a name of
-          # its own per run (a re-run never replaces a download link), checked before upload, read
-          # back with the token the family has, and before latest.json so the channel never offers a
-          # version whose installer is missing.
-          shopt -s nullglob
-          DMGS=("$BUNDLE"/dmg/*.dmg)
-          if [ "${#DMGS[@]}" -ne 1 ]; then
-            echo "::error::expected exactly one .dmg in $BUNDLE/dmg, found ${#DMGS[@]}"
-            exit 1
-          fi
-          DMG_NAME="DropboxSyncDesktop-$VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.dmg"
-          DMG="$OUT/$DMG_NAME"
-          cp "${DMGS[0]}" "$DMG"
-          xcrun stapler validate "$DMG"
+          # its own per run (a re-run never replaces a download link), checked before any upload
+          # (above), read back with the token the family has, and before latest.json so the channel
+          # never offers a version whose installer is missing.
           gh release upload "$GITHUB_REF_NAME" -R "$UPDATES_REPO" "$DMG"
           DMG_ID=$(gh api "repos/$UPDATES_REPO/releases/tags/$GITHUB_REF_NAME" \
             --jq ".assets[] | select(.name == \"$DMG_NAME\") | .id")
@@ -541,11 +558,14 @@ jobs:
             echo "::error::the uploaded $DMG_NAME is not on the release"
             exit 1
           fi
-          curl -sSfL -H "Authorization: Bearer $UPDATER_GITHUB_TOKEN" \
-            -H "Accept: application/octet-stream" -o "$OUT/fetched.dmg" \
-            "https://api.github.com/repos/$UPDATES_REPO/releases/assets/$DMG_ID"
-          if ! cmp -s "$DMG" "$OUT/fetched.dmg"; then
-            echo "::error::the installer downloaded with UPDATER_GITHUB_TOKEN is not the one uploaded"
+          if ! curl -sSfL -H "Authorization: Bearer $UPDATER_GITHUB_TOKEN" \
+                 -H "Accept: application/octet-stream" -o "$OUT/fetched.dmg" \
+                 "https://api.github.com/repos/$UPDATES_REPO/releases/assets/$DMG_ID" \
+             || ! cmp -s "$DMG" "$OUT/fetched.dmg"; then
+            # Unlike an archive, which nothing offers until latest.json names it, an installer on the
+            # release page is downloadable as soon as it is there: a bad one must not stay.
+            gh api -X DELETE "repos/$UPDATES_REPO/releases/assets/$DMG_ID" || true
+            echo "::error::the installer could not be read back with UPDATER_GITHUB_TOKEN, or is not the one uploaded; removed from the release"
             exit 1
           fi
 
