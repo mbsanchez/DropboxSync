@@ -40,8 +40,8 @@ MIT — see `LICENSE`.
 
 Pushing a tag matching `v*` runs `.github/workflows/release.yml`: build → sign → notarize →
 staple → verify → a draft GitHub release here or, with the family update channel configured (see
-below), a release in the private updates repository instead. `workflow_dispatch` runs the same job without
-minting a tag, and uploads the artifacts instead of publishing them.
+below), a release in the private updates repository instead. `workflow_dispatch` runs the same
+job without minting a tag, and uploads the artifacts instead of publishing them.
 
 It automates the path that DBSYNC-72 Slice 4 proved by hand first, and it verifies its own
 output with the checks a user's Mac performs on arrival — `codesign --deep --strict`,
@@ -124,9 +124,10 @@ carries that version (see below).
   is built from the stapled app, notarized and stapled, read back with the read-only token before
   `latest.json` changes, and named per run like the archive
   (`DropboxSyncDesktop-<version>-<run id>-<attempt>.dmg`). After a re-run a release can hold more
-  than one; any of them installs the same version, because one that failed the read-back is
-  removed. Take the highest `<run id>-<attempt>`. An installed copy then updates itself. **It contains the read-only token:
-  never share it outside the family**, and never attach it to a release of this repository.
+  than one: take the highest `<run id>-<attempt>` **from a run that succeeded**. A run that cannot
+  read its installer back fails and tries to remove it; if its log says it could not, delete that
+  file by hand. An installed copy then updates itself. **The installer contains the read-only
+  token: never share it outside the family**, and never attach it to a release of this repository.
 - **Family builds come from tag runs.** A local build with the `UPDATER_*` values in
   `apps/desktop/.env` compiles (one or two of them fails the build on purpose), but at the
   `Cargo.toml` version it never checks: `0.1.0` outranks every `0.1.0-beta.N`, so it would never

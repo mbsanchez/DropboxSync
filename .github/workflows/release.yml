@@ -314,9 +314,9 @@ jobs:
           rm -f "$BUNDLE"/dmg/*.dmg
           DMG="$BUNDLE/dmg/DropboxSyncDesktop_${APP_VERSION}_aarch64.dmg"
           bash apps/desktop/scripts/make-dmg.sh "$APP" "$DMG"
-          # The identity the app was signed with. `--keychain` would not pin it: codesign still signs
-          # from the rest of the search list when that keychain lacks it (checked on macOS 26), so the
-          # guard is "Verify", which requires the image's team to equal the app's.
+          # The identity the app was signed with. Do not count on `--keychain` to pin it: despite
+          # `man codesign`, macOS 26.5.1 signed with that option naming an empty keychain. The guard is
+          # "Verify", which requires the image's team to equal the app's.
           codesign --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$DMG"
           xcrun notarytool submit "$DMG" \
             --key "$KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" \
@@ -379,8 +379,8 @@ jobs:
             exit 1
           fi
           # The app inside the image is what a user runs, so it gets the same checks as the app above:
-          # its own ticket (it must open offline), an intact seal (a copy that lost symlinks or
-          # extended attributes still has a ticket) and Gatekeeper's verdict.
+          # its own ticket (it must open offline), an intact seal (a copy with a missing, added or
+          # changed file can still have a ticket) and Gatekeeper's verdict.
           MNT=$(mktemp -d)
           hdiutil attach -readonly -nobrowse -mountpoint "$MNT" "${DMGS[0]}" >/dev/null
           INNER="$MNT/DropboxSyncDesktop.app"
@@ -388,7 +388,9 @@ jobs:
           xcrun stapler validate "$INNER" || FAILED="$FAILED stapler"
           codesign --verify --deep --strict --verbose=2 "$INNER" || FAILED="$FAILED codesign"
           spctl --assess --type execute --verbose=4 "$INNER" || FAILED="$FAILED spctl"
-          hdiutil detach "$MNT" >/dev/null || hdiutil detach -force "$MNT" >/dev/null
+          # A stuck unmount must not hide the result below, nor fail a good release.
+          hdiutil detach "$MNT" >/dev/null || hdiutil detach -force "$MNT" >/dev/null \
+            || echo "::warning::could not detach $MNT"
           if [ -n "$FAILED" ]; then
             echo "::error::the app inside the .dmg failed:$FAILED"
             exit 1
@@ -552,10 +554,10 @@ jobs:
           # (above), read back with the token the family has, and before latest.json so the channel
           # never offers a version whose installer is missing.
           gh release upload "$GITHUB_REF_NAME" -R "$UPDATES_REPO" "$DMG"
-          DMG_ID=$(gh api "repos/$UPDATES_REPO/releases/tags/$GITHUB_REF_NAME" \
-            --jq ".assets[] | select(.name == \"$DMG_NAME\") | .id")
-          if [ -z "$DMG_ID" ]; then
-            echo "::error::the uploaded $DMG_NAME is not on the release"
+          if ! DMG_ID=$(gh api "repos/$UPDATES_REPO/releases/tags/$GITHUB_REF_NAME" \
+                 --jq ".assets[] | select(.name == \"$DMG_NAME\") | .id") \
+             || [ -z "$DMG_ID" ]; then
+            echo "::error::could not find the uploaded $DMG_NAME on the release, so it was not read back: if it is there, delete it by hand"
             exit 1
           fi
           if ! curl -sSfL -H "Authorization: Bearer $UPDATER_GITHUB_TOKEN" \
@@ -564,8 +566,12 @@ jobs:
              || ! cmp -s "$DMG" "$OUT/fetched.dmg"; then
             # Unlike an archive, which nothing offers until latest.json names it, an installer on the
             # release page is downloadable as soon as it is there: a bad one must not stay.
-            gh api -X DELETE "repos/$UPDATES_REPO/releases/assets/$DMG_ID" || true
-            echo "::error::the installer could not be read back with UPDATER_GITHUB_TOKEN, or is not the one uploaded; removed from the release"
+            if gh api -X DELETE "repos/$UPDATES_REPO/releases/assets/$DMG_ID"; then
+              GONE="it was removed from the release"
+            else
+              GONE="it could NOT be removed: delete $DMG_NAME from the release by hand"
+            fi
+            echo "::error::the installer could not be read back with UPDATER_GITHUB_TOKEN, or is not the one uploaded; $GONE"
             exit 1
           fi
 
