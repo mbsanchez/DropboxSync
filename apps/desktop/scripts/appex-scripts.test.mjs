@@ -24,8 +24,11 @@ const REQUIRED = {
     /SIGN_ARGS\+=\(MARKETING_VERSION="\$DBSYNC_APPEX_VERSION" CURRENT_PROJECT_VERSION="\$DBSYNC_APPEX_BUILD"\)/,
   "principal class guard": /does not match the ObjC class the binary exports/,
   "no extension left over from the previous build (DBSYNC-132)": /^rm -rf "\$OUT"$(?=[\s\S]*^xcodebuild \\$)/m,
-  "colour icon guard (DBSYNC-132)": /! -s "\$OUT\/Contents\/Resources\/\$\{ICON%\.icns\}\.icns"/,
-  "sidebar symbol guard (DBSYNC-132)": /e\.AssetType === "Vector Glyph" && e\.Name === process\.env\.SYMBOL/,
+  "a build with no extension fails (DBSYNC-132)": /^if \[\[ ! -d "\$OUT" \]\]; then\n\s*echo "ERROR: [^\n]*\n\s*exit 1$/m,
+  "colour icon guard (DBSYNC-132)":
+    /^\s*if \[\[ -z "\$ICON" \|\| ! -s "\$OUT\/Contents\/Resources\/\$\{ICON%\.icns\}\.icns" \]\]; then\n\s*echo "ERROR: [^\n]*\n\s*exit 1$/m,
+  "sidebar symbol guard (DBSYNC-132)":
+    /^\s*if \[\[ -z "\$SYMBOL" \]\] \|\| ! xcrun assetutil --info [^\n]*\n[^\n]*\n\s*process\.exit\(entries\.some\(\(e\) => e\.AssetType === "Vector Glyph" && e\.Name === process\.env\.SYMBOL\) \? 0 : 1\);'; then\n(?:\s*echo "[^\n]*\n)+\s*exit 1$/m,
 };
 
 const script = () => readFileSync(join(macos, "FileProviderExtension", "build-appex.sh"), "utf8");

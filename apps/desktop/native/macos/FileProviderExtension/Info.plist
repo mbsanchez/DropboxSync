@@ -9,8 +9,9 @@
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<!-- DBSYNC-132. The Finder sidebar draws the symbol named here, in one colour; without it the entry is a
-	     plain folder. CFBundleIconFile is the app's own colour icon. Xcode builds without an error when
-	     either file is missing, so build-appex.sh checks the built extension for both. -->
+	     plain folder. CFBundleIconFile is the app's own colour icon. Xcode only warns when the symbol's
+	     drawing is missing, and says nothing when either one is left out of the Resources phase, so
+	     build-appex.sh checks the built extension for both. -->
 	<key>CFBundleIconFile</key>
 	<string>icon</string>
 	<key>CFBundleIcons</key>

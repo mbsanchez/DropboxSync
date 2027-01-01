@@ -137,6 +137,11 @@ xcodebuild \
   CODE_SIGNING_ALLOWED="${CODE_SIGNING_ALLOWED:-YES}" \
   "${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"}"
 
+# Every check below reads the built extension, so a build that put it somewhere else must not pass them all.
+if [[ ! -d "$OUT" ]]; then
+  echo "ERROR: xcodebuild succeeded but there is no extension at $OUT" >&2
+  exit 1
+fi
 echo "Built: $OUT"
 
 # Guard the coupling between FileProviderExtension.swift's @objc(...) name and the plist's principal class.
@@ -167,7 +172,7 @@ if [[ -d "$OUT" ]]; then
   fi
   SYMBOL=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIcons:CFBundlePrimaryIcon:CFBundleSymbolName" "$OUT/Contents/Info.plist" 2>/dev/null || true)
   # The catalog's own listing, not just the file: a symbol is a "Vector Glyph" entry with its name.
-  if [[ -z "$SYMBOL" ]] || ! xcrun assetutil --info "$OUT/Contents/Resources/Assets.car" 2>/dev/null | SYMBOL="$SYMBOL" node -e '
+  if [[ -z "$SYMBOL" ]] || ! xcrun assetutil --info "$OUT/Contents/Resources/Assets.car" | SYMBOL="$SYMBOL" node -e '
       const entries = JSON.parse(require("node:fs").readFileSync(0, "utf8") || "[]");
       process.exit(entries.some((e) => e.AssetType === "Vector Glyph" && e.Name === process.env.SYMBOL) ? 0 : 1);'; then
     echo "ERROR: the extension's asset catalog has no symbol '${SYMBOL}' (CFBundleSymbolName in Info.plist)." >&2
