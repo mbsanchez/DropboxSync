@@ -17,8 +17,9 @@ the extension has no network and no keychain access) is
 | `ProjectionModel.swift`, `ProjectionStore.swift` | The read-only projection in `app.db`. |
 | `Exchange.swift` | Asks the host for a file, or to write a change. |
 | `Info.plist` | Extension point, bare ObjC principal class, `NSExtensionFileProviderSupportsEnumeration`, `DBSyncAppGroupID`. Deliberately no `NSExtensionFileProviderDocumentGroup`. |
+| `Assets.xcassets` | `dropboxsync`, the symbol Finder draws in the sidebar (`CFBundleSymbolName`). One colour, so the arrows are holes. The colour icon (`CFBundleIconFile`) is `src-tauri/icons/icon.icns`, referenced and not copied. |
 | `DropboxSyncFileProvider.entitlements` | Template: sandbox plus `__APP_GROUP_ID__`. No network entitlement. |
-| `build-appex.sh` | Builds and signs the appex. |
+| `build-appex.sh` | Builds and signs the appex. Fails if the principal class or either icon is missing from it. |
 | `DropboxSyncFileProvider.xcodeproj` | Deployment target 13.0, hardened runtime, `DEVELOPMENT_TEAM` empty. |
 
 ## Build
@@ -45,6 +46,9 @@ Check the result:
 codesign -d --entitlements - --xml build/DropboxSyncFileProvider.appex   # sandbox + the group, no network
 plutil -p build/DropboxSyncFileProvider.appex/Contents/Info.plist        # NSExtensionPointIdentifier
 ```
+
+**Changing the sidebar symbol.** Finder keeps the symbol it has already loaded, so a new build can show the old
+one until Finder is relaunched. Going from no symbol to a system one showed at once (DBSYNC-132, macOS 26.5).
 
 ## Turning the domain on
 

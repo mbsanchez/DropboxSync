@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The Finder sidebar symbol (DBSYNC-132), in Apple's SF Symbols template layout: the group ids and the
+     guide lines are what the asset compiler reads. The cloud is the one in src-tauri/icons/icon.svg. Its
+     arrows are redrawn thicker, because the icon's own vanish at sidebar size, and they are holes in the
+     cloud: macOS paints a symbol in a single colour. -->
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" width="3300" height="2200">
+  <g id="Notes">
+    <rect id="artboard" width="3300" height="2200" style="fill:white"/>
+    <text id="template-version" x="3036" y="1933" style="text-anchor:end">Template v.3.0</text>
+  </g>
+  <g id="Guides">
+    <line id="Baseline-S" x1="263" x2="3036" y1="696" y2="696" style="fill:none;stroke:#27AAE1;stroke-width:0.5"/>
+    <line id="Capline-S" x1="263" x2="3036" y1="625.541" y2="625.541" style="fill:none;stroke:#27AAE1;stroke-width:0.5"/>
+    <line id="Baseline-M" x1="263" x2="3036" y1="1126" y2="1126" style="fill:none;stroke:#27AAE1;stroke-width:0.5"/>
+    <line id="Capline-M" x1="263" x2="3036" y1="1055.541" y2="1055.541" style="fill:none;stroke:#27AAE1;stroke-width:0.5"/>
+    <line id="Baseline-L" x1="263" x2="3036" y1="1556" y2="1556" style="fill:none;stroke:#27AAE1;stroke-width:0.5"/>
+    <line id="Capline-L" x1="263" x2="3036" y1="1485.541" y2="1485.541" style="fill:none;stroke:#27AAE1;stroke-width:0.5"/>
+    <line id="left-margin-Regular-M" x1="1391" x2="1391" y1="1030" y2="1150" style="fill:none;stroke:#00AEEF;stroke-width:0.5"/>
+    <line id="right-margin-Regular-M" x1="1533.8" x2="1533.8" y1="1030" y2="1150" style="fill:none;stroke:#00AEEF;stroke-width:0.5"/>
+  </g>
+  <g id="Symbols">
+    <g id="Regular-M" transform="matrix(1 0 0 1 1400 1126)">
+      <path d="M100.62 -45.42C114.14 -44.49 124.80 -33.36 124.80 -19.63C124.80 -5.28 113.15 6.37 98.80 6.37L31.20 6.37C13.99 6.37 0.00 -7.62 0.00 -24.83C0.00 -40.90 12.17 -54.16 27.82 -55.82C34.32 -68.30 47.37 -76.83 62.40 -76.83C81.33 -76.83 97.08 -63.36 100.62 -45.42Z
+       M59.88 -14.87C57.96 -15.17 56.11 -15.78 54.42 -16.69L57.69 -22.30L40.68 -20.20L47.19 -4.34L50.47 -9.97C53.03 -8.55 55.82 -7.60 58.71 -7.17C72.20 -5.13 84.79 -14.41 86.82 -27.90L79.12 -29.07C77.71 -19.84 69.10 -13.48 59.88 -14.87Z
+       M74.33 -53.21C71.77 -54.63 68.98 -55.58 66.09 -56.01C52.60 -58.05 40.01 -48.77 37.98 -35.28L45.68 -34.11C47.09 -43.34 55.70 -49.70 64.92 -48.31C66.84 -48.01 68.69 -47.40 70.38 -46.49L67.11 -40.88L84.12 -42.98L77.61 -58.84Z"/>
+    </g>
+  </g>
+</svg>

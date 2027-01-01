@@ -120,6 +120,11 @@ if [[ -n "${DBSYNC_APPEX_VERSION:-}" && -n "${DBSYNC_APPEX_BUILD:-}" ]]; then
   echo "appex version $DBSYNC_APPEX_VERSION ($DBSYNC_APPEX_BUILD)"
 fi
 
+OUT="${DERIVED}/Build/Products/${CONFIG}/${SCHEME}.appex"
+# DBSYNC-132: start from no built extension. When an asset goes missing, xcodebuild leaves the one from the
+# previous build in place, and the icon guard below would pass on it.
+rm -rf "$OUT"
+
 # -scheme is required with -derivedDataPath on recent Xcode; keeps all output under native/.../build/.
 # With `set -u`, a plain "${SIGN_ARGS[@]}" can fail when the array is empty (macOS Bash 3.2).
 xcodebuild \
@@ -132,7 +137,11 @@ xcodebuild \
   CODE_SIGNING_ALLOWED="${CODE_SIGNING_ALLOWED:-YES}" \
   "${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"}"
 
-OUT="${DERIVED}/Build/Products/${CONFIG}/${SCHEME}.appex"
+# Every check below reads the built extension, so a build that put it somewhere else must not pass them all.
+if [[ ! -d "$OUT" ]]; then
+  echo "ERROR: xcodebuild succeeded but there is no extension at $OUT" >&2
+  exit 1
+fi
 echo "Built: $OUT"
 
 # Guard the coupling between FileProviderExtension.swift's @objc(...) name and the plist's principal class.
@@ -153,6 +162,24 @@ if [[ -d "$OUT" ]]; then
     exit 1
   fi
   echo "Principal class OK: ${DECLARED}"
+
+  # DBSYNC-132: both icons the plist names must be in the extension. xcodebuild only warns when the symbol's
+  # drawing is missing, and the entry in the Finder sidebar silently goes back to a plain folder.
+  ICON=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" "$OUT/Contents/Info.plist" 2>/dev/null || true)
+  if [[ -z "$ICON" || ! -s "$OUT/Contents/Resources/${ICON%.icns}.icns" ]]; then
+    echo "ERROR: the extension does not contain the colour icon its Info.plist names (CFBundleIconFile '${ICON}')." >&2
+    exit 1
+  fi
+  SYMBOL=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIcons:CFBundlePrimaryIcon:CFBundleSymbolName" "$OUT/Contents/Info.plist" 2>/dev/null || true)
+  # The catalog's own listing, not just the file: a symbol is a "Vector Glyph" entry with its name.
+  if [[ -z "$SYMBOL" ]] || ! xcrun assetutil --info "$OUT/Contents/Resources/Assets.car" | SYMBOL="$SYMBOL" node -e '
+      const entries = JSON.parse(require("node:fs").readFileSync(0, "utf8") || "[]");
+      process.exit(entries.some((e) => e.AssetType === "Vector Glyph" && e.Name === process.env.SYMBOL) ? 0 : 1);'; then
+    echo "ERROR: the extension's asset catalog has no symbol '${SYMBOL}' (CFBundleSymbolName in Info.plist)." >&2
+    echo "       Finder would show a plain folder in the sidebar. Check Assets.xcassets/${SYMBOL}.symbolset." >&2
+    exit 1
+  fi
+  echo "Icons OK: ${ICON%.icns}.icns, symbol ${SYMBOL}"
 fi
 if [[ -d "$OUT" ]]; then
   mkdir -p "${ROOT}/build"
